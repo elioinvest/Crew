@@ -50,6 +50,72 @@ fn agents_take(path: &Path) -> bool {
     !path.extension().is_some_and(|e| e.eq_ignore_ascii_case("bmp"))
 }
 
+/// Puts an image onto the Windows clipboard as both CF_DIB and PNG so `agy`'s native Ctrl+V
+/// (`edit.paste`) attaches it cleanly as `[Attachment: ...]` instead of a raw file path.
+fn put_image_on_clipboard(path: &Path) -> bool {
+    use windows::Win32::Foundation::HANDLE;
+    use windows::Win32::System::DataExchange::{CloseClipboard, EmptyClipboard, OpenClipboard, RegisterClipboardFormatW, SetClipboardData};
+    use windows::Win32::System::Memory::{GMEM_MOVEABLE, GlobalAlloc, GlobalLock, GlobalUnlock};
+
+    let Ok(raw) = std::fs::read(path) else { return false };
+    let Ok(img) = image::load_from_memory(&raw) else { return false };
+    let rgba = img.to_rgba8();
+    let (w, h) = rgba.dimensions();
+    if w == 0 || h == 0 {
+        return false;
+    }
+
+    // Standard 32-bit bottom-up BGRA DIB (CF_DIB = 8).
+    let pixel_bytes = (w as usize) * (h as usize) * 4;
+    let mut dib = Vec::with_capacity(40 + pixel_bytes);
+    dib.extend_from_slice(&40u32.to_le_bytes()); // biSize
+    dib.extend_from_slice(&(w as i32).to_le_bytes()); // biWidth
+    dib.extend_from_slice(&(h as i32).to_le_bytes()); // biHeight (positive = bottom-up)
+    dib.extend_from_slice(&1u16.to_le_bytes()); // biPlanes
+    dib.extend_from_slice(&32u16.to_le_bytes()); // biBitCount
+    dib.extend_from_slice(&0u32.to_le_bytes()); // biCompression = BI_RGB
+    dib.extend_from_slice(&(pixel_bytes as u32).to_le_bytes()); // biSizeImage
+    dib.extend_from_slice(&[0u8; 16]); // XPels, YPels, ClrUsed, ClrImportant
+    for y in (0..h).rev() {
+        for x in 0..w {
+            let p = rgba.get_pixel(x, y).0;
+            dib.extend_from_slice(&[p[2], p[1], p[0], p[3]]);
+        }
+    }
+
+    let png = if path.extension().is_some_and(|e| e.eq_ignore_ascii_case("png")) {
+        raw
+    } else {
+        let mut out = std::io::Cursor::new(Vec::new());
+        if rgba.write_to(&mut out, image::ImageFormat::Png).is_err() {
+            return false;
+        }
+        out.into_inner()
+    };
+
+    unsafe {
+        if OpenClipboard(None).is_err() {
+            return false;
+        }
+        let _ = EmptyClipboard();
+        let write_fmt = |fmt: u32, data: &[u8]| -> bool {
+            let Ok(hmem) = GlobalAlloc(GMEM_MOVEABLE, data.len()) else { return false };
+            let ptr = GlobalLock(hmem) as *mut u8;
+            if ptr.is_null() {
+                return false;
+            }
+            std::ptr::copy_nonoverlapping(data.as_ptr(), ptr, data.len());
+            let _ = GlobalUnlock(hmem);
+            SetClipboardData(fmt, Some(HANDLE(hmem.0))).is_ok()
+        };
+        let ok_dib = write_fmt(8, &dib); // CF_DIB
+        let png_fmt = RegisterClipboardFormatW(windows::core::w!("PNG"));
+        let ok_png = png_fmt != 0 && write_fmt(png_fmt, &png);
+        let _ = CloseClipboard();
+        ok_dib || ok_png
+    }
+}
+
 impl CrewApp {
     fn attachment_dir(&self) -> PathBuf {
         self.paths.data_dir.join("attachments")
@@ -151,6 +217,7 @@ impl CrewApp {
         let Some(o) = self.open.iter_mut().find(|o| o.key == key) else { return };
         let files = std::mem::take(&mut o.attachments);
         let codex = o.agent == "codex";
+        let agy = o.agent == "agy";
         let sent: Vec<PathBuf> = files.iter().filter(|f| f.is_image).map(|f| f.path.clone()).collect();
         if !sent.is_empty() {
             o.sent_images.push(sent);
@@ -169,12 +236,28 @@ impl CrewApp {
         let joined = [refs.join(" "), text.trim().to_string()].into_iter().filter(|s| !s.is_empty()).collect::<Vec<_>>().join(" ");
         let body = self.with_skills(key, &joined);
         let body = agents_panel::with_agent_note(&body, &self.roster).replace("\r\n", "\r").replace('\n', "\r");
-        let images: Vec<String> = files.iter().filter(|f| f.is_image).map(|f| f.path.to_string_lossy().to_string()).collect();
+        let images: Vec<PathBuf> = files.iter().filter(|f| f.is_image).map(|f| f.path.clone()).collect();
         cx.spawn(async move |_, cx| {
             let ex = cx.background_executor().clone();
             for image in &images {
-                term.write(format!("\x1b[200~{image}\x1b[201~").as_bytes());
-                ex.timer(Duration::from_millis(350)).await;
+                let mut pasted_natively = false;
+                if agy && put_image_on_clipboard(image) {
+                    let before = term.screen_text();
+                    term.write(b"\x16"); // Ctrl+V -> agy's native edit.paste
+                    for _ in 0..12 {
+                        ex.timer(Duration::from_millis(50)).await;
+                        let now = term.screen_text();
+                        if now != before {
+                            pasted_natively = true;
+                            break;
+                        }
+                    }
+                }
+                if !pasted_natively {
+                    let path_str = image.to_string_lossy();
+                    term.write(format!("\x1b[200~{path_str}\x1b[201~").as_bytes());
+                    ex.timer(Duration::from_millis(350)).await;
+                }
             }
             if !body.is_empty() {
                 let gap = if images.is_empty() { "" } else { " " };

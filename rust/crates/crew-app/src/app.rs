@@ -66,8 +66,8 @@ const SESSIONS_SHOWN: usize = 8;
 const USAGE_TICK: Duration = Duration::from_secs(30);
 const CODEX_CHECK_EVERY: Duration = Duration::from_secs(2 * 60);
 const CLAUDE_CHECK_EVERY: Duration = Duration::from_secs(5 * 60);
-/// Antigravity's limits are weekly: a check now and then is plenty.
-const AGY_CHECK_EVERY: Duration = Duration::from_secs(10 * 60);
+/// Antigravity has both a 5-hour and weekly limit; `agy -p /usage` is lightweight.
+const AGY_CHECK_EVERY: Duration = Duration::from_secs(2 * 60);
 const TOKENS_EVERY: Duration = Duration::from_secs(5 * 60);
 
 struct OpenSession {
@@ -975,12 +975,28 @@ impl CrewApp {
                 return;
             }
         };
+        let agy_launch_mode = if agent == "agy" {
+            if argv.iter().any(|a| a == "--dangerously-skip-permissions") {
+                Some("bypassPermissions".to_string())
+            } else {
+                match self.config.str("agyMode") {
+                    m @ ("auto" | "acceptEdits" | "plan") => Some(m.to_string()),
+                    _ => None,
+                }
+            }
+        } else {
+            None
+        };
         let key = self.attach(agent, id, cwd, title, resume, Arc::new(term), window, cx);
         if let Some(o) = self.open.iter_mut().find(|o| o.key == key) {
             o.provider = provider;
             // What was picked in it last time.
             o.chips.provider_model = model;
             o.chips.provider_effort = effort;
+            o.chips.agy_launch_mode = agy_launch_mode.clone();
+            if let Some(m) = agy_launch_mode {
+                o.chips.live.mode = Some(m);
+            }
         }
     }
 
@@ -1002,7 +1018,7 @@ impl CrewApp {
             self.service
                 .remote_terminal(&id, agent, &cwd.to_string_lossy(), &term);
         }
-        let view = cx.new(|cx| TerminalView::new(term, palette, size, cx));
+        let view = cx.new(|cx| TerminalView::new(term, palette, size, agent, cx));
         let key = self.next_key;
         self.next_key += 1;
         cx.subscribe_in(&view, window, move |app, _, event, window, cx| {
@@ -1021,6 +1037,11 @@ impl CrewApp {
             }
             if matches!(event, TerminalEvent::Copied) {
                 app.toast(t("Copied"), overlays::ToastKind::Plain, cx);
+                // Return keyboard focus to the composer after copying from a non-SSH terminal so
+                // the user can immediately type or paste into the input box.
+                if app.active().is_some_and(|o| o.agent != "ssh") {
+                    app.composer.update(cx, |c, cx| c.focus(window, cx));
+                }
                 return;
             }
             if matches!(event, TerminalEvent::Exited)

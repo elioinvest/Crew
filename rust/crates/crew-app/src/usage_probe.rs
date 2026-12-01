@@ -77,9 +77,12 @@ pub fn claude(config: &Config, paths: &Paths) -> Option<PlanUsage> {
     result
 }
 
-/// Antigravity's /usage, read the same way: its own empty folder, a tall screen so every model
-/// group shows without scrolling, and Escape and done.
+/// Antigravity's /usage: tries fast headless TSV (`agy -p /usage`) first, falling back to the
+/// hidden TUI screen scrape for older CLI versions.
 pub fn agy(config: &Config, paths: &Paths) -> Option<PlanUsage> {
+    if let Some(u) = crew_core::usage::agy_live(config) {
+        return Some(u);
+    }
     let cwd = paths.data_dir.join("usage-probe");
     std::fs::create_dir_all(&cwd).ok()?;
     let command = Some(config.str("agyCommand").trim().trim_matches('"').to_string()).filter(|c| !c.is_empty()).unwrap_or_else(|| "agy".into());

@@ -230,7 +230,7 @@ pub fn parse_claude_usage_screen(text: &str) -> Option<PlanUsage> {
 /// ```
 pub fn parse_agy_usage_screen(text: &str) -> Option<PlanUsage> {
     static GROUP: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"^\s*([A-Z][A-Z0-9 .&-]*?) MODELS\s*$").unwrap());
-    static LIMIT: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"(?i)^\s*(weekly|daily|5-hour|hourly) limit remaining").unwrap());
+    static LIMIT: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"(?i)^\s*(weekly|daily|five[- ]hour|5[- ]hour|hourly) limit remaining").unwrap());
     static PERCENT: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"(\d+(?:\.\d+)?)%\s*$").unwrap());
     static REFRESH: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"(?i)refreshes in\s+(?:(\d+)d)?\s*(?:(\d+)h)?\s*(?:(\d+)m)?").unwrap());
     static PLAN: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"\(Antigravity ([^()]+?) Quota\)").unwrap());
@@ -243,11 +243,15 @@ pub fn parse_agy_usage_screen(text: &str) -> Option<PlanUsage> {
             group = Some(group_name(&m[1]));
             open = None;
         } else if let Some(m) = LIMIT.captures(line) {
-            let minutes = match m[1].to_lowercase().as_str() {
-                "weekly" => 10080,
-                "daily" => 1440,
-                "5-hour" => 300,
-                _ => 60,
+            let kind = m[1].to_lowercase();
+            let minutes = if kind == "weekly" {
+                10080
+            } else if kind == "daily" {
+                1440
+            } else if kind.contains("five") || kind.starts_with('5') {
+                300
+            } else {
+                60
             };
             windows.push(PlanWindow { used: 0., resets_at: None, minutes, label: group.clone() });
             open = Some(windows.len() - 1);
@@ -259,16 +263,95 @@ pub fn parse_agy_usage_screen(text: &str) -> Option<PlanUsage> {
             open = None;
         }
     }
-    // Antigravity's own limits are the Gemini group's; the Claude and GPT group is another's models.
-    if windows.iter().any(|w| w.label.as_deref().is_some_and(|l| l.starts_with("Gemini"))) {
-        windows.retain(|w| w.label.as_deref().is_some_and(|l| l.starts_with("Gemini")));
-    }
-    // One group left: its limits read like Claude's and Codex's ("5-hour", "week").
-    for w in &mut windows {
-        w.label = None;
-    }
+    finalize_agy_windows(&mut windows);
     let plan = PLAN.captures(text).map(|m| m[1].trim().to_string());
     (!windows.is_empty()).then(|| PlanUsage { at: now, plan, windows })
+}
+
+/// Keeps Gemini's limits (and any other group that has been used), ordered shortest window first
+/// (5-hour before weekly, matching Claude Code and Codex).
+fn finalize_agy_windows(windows: &mut Vec<PlanWindow>) {
+    let has_gemini = windows.iter().any(|w| w.label.as_deref().is_some_and(|l| l.starts_with("Gemini")));
+    if has_gemini {
+        let other_used = windows
+            .iter()
+            .any(|w| !w.label.as_deref().is_some_and(|l| l.starts_with("Gemini")) && (w.used > 0.0 || w.resets_at.is_some()));
+        if !other_used {
+            windows.retain(|w| w.label.as_deref().is_some_and(|l| l.starts_with("Gemini")));
+            for w in windows.iter_mut() {
+                w.label = None;
+            }
+        }
+    } else {
+        for w in windows.iter_mut() {
+            w.label = None;
+        }
+    }
+    windows.sort_by_key(|w| (w.label.as_deref().is_some_and(|l| !l.starts_with("Gemini")), w.minutes));
+}
+
+/// Parses `agy -p /usage` TSV output:
+/// `Gemini Models\tWeekly Limit Remaining\t96%\t2026-12-04T08:24:32Z`
+pub fn parse_agy_usage_tsv(text: &str) -> Option<PlanUsage> {
+    let now = now_ms();
+    let mut windows = Vec::new();
+    for line in text.lines() {
+        let cols: Vec<&str> = line.split('\t').map(str::trim).collect();
+        if cols.len() < 3 {
+            continue;
+        }
+        let lower_limit = cols[1].to_lowercase();
+        let minutes = if lower_limit.contains("weekly") {
+            10080
+        } else if lower_limit.contains("five hour") || lower_limit.contains("five-hour") || lower_limit.contains("5-hour") || lower_limit.contains("5 hour") {
+            300
+        } else if lower_limit.contains("daily") {
+            1440
+        } else if lower_limit.contains("hourly") {
+            60
+        } else {
+            continue;
+        };
+        let pct_str = cols[2].trim_end_matches('%').trim();
+        let Ok(remaining) = pct_str.parse::<f64>() else { continue };
+        let used = (100. - remaining).clamp(0., 100.);
+        let resets_at = cols.get(3).and_then(|s| parse_ms(s)).filter(|&ms| ms > 0);
+        let raw_group = cols[0].trim();
+        let stripped = raw_group
+            .strip_suffix(" Models")
+            .or_else(|| raw_group.strip_suffix(" models"))
+            .or_else(|| raw_group.strip_suffix(" MODELS"))
+            .unwrap_or(raw_group);
+        let label = (!stripped.is_empty()).then(|| group_name(&stripped.to_uppercase()));
+        windows.push(PlanWindow { used, resets_at, minutes, label });
+    }
+    finalize_agy_windows(&mut windows);
+    (!windows.is_empty()).then(|| PlanUsage { at: now, plan: None, windows })
+}
+
+/// Antigravity's current limits, via `agy -p /usage` (fast TSV without spawning a TUI).
+pub fn agy_live(config: &Config) -> Option<PlanUsage> {
+    let command = config.str("agyCommand").trim().trim_matches('"');
+    let command = if command.is_empty() { "agy" } else { command };
+    if !env::command_exists(command) {
+        return None;
+    }
+    let launch = agents::shell_command(&[
+        command.to_string(),
+        "-p".to_string(),
+        "/usage".to_string(),
+        "--print-timeout".to_string(),
+        "15s".to_string(),
+    ]);
+    let mut cmd = Command::new(&launch.program);
+    cmd.args(&launch.args).env_clear().envs(env::clean_env()).envs(launch.env).stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::null());
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        cmd.creation_flags(0x0800_0000); // CREATE_NO_WINDOW
+    }
+    let out = cmd.output().ok()?;
+    parse_agy_usage_tsv(&String::from_utf8_lossy(&out.stdout))
 }
 
 /// Antigravity's last reading, kept so it shows as soon as Crew starts, as Claude's hook file does.
@@ -1030,6 +1113,11 @@ mod tests {
         let left = u.windows[0].resets_at.unwrap() - u.at;
         assert_eq!(left, (152 * 60 + 43) * 60_000);
         assert!(parse_agy_usage_screen("Models & Quota\nloading").is_none());
+
+        let tsv = "Gemini Models\tWeekly Limit Remaining\t96%\t2026-12-04T08:24:32Z\nGemini Models\tFive Hour Limit Remaining\t86%\t2026-11-27T13:24:32Z\nClaude and GPT models\tWeekly Limit Remaining\t100%\t1970-01-01T00:00:00Z\nClaude and GPT models\tFive Hour Limit Remaining\t100%\t1970-01-01T00:00:00Z\n";
+        let u = parse_agy_usage_tsv(tsv).unwrap();
+        let got: Vec<(Option<&str>, i64, i64, bool)> = u.windows.iter().map(|w| (w.label.as_deref(), w.used.round() as i64, w.minutes, w.resets_at.is_some())).collect();
+        assert_eq!(got, [(None, 14, 300, true), (None, 4, 10080, true)]);
     }
 
     #[test]

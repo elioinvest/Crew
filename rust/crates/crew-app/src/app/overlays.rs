@@ -350,7 +350,7 @@ impl CrewApp {
         Some(
             div()
                 .absolute()
-                .bottom(px(40.))
+                .top(px(48.))
                 .left(px(0.))
                 .right(px(0.))
                 .flex()

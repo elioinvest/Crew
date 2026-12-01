@@ -196,12 +196,61 @@ fn find_in(file: &Path, n: u32, context: &str, cache: &Path) -> Option<PathBuf> 
     write_out(file, &e, cache)
 }
 
+/// Parses a size hint like "(32 KB)" or "(1.5 MB)" from Antigravity's `1 image(s) (32 KB)` line.
+fn size_hint_bytes(context: &str) -> Option<(u64, u64)> {
+    static SIZE: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"(?i)\((\d+(?:\.\d+)?)\s*(B|KB|MB)\)").unwrap());
+    let c = SIZE.captures(context)?;
+    let val: f64 = c[1].parse().ok()?;
+    let unit = c[2].to_uppercase();
+    let (unit_bytes, tol) = match unit.as_str() {
+        "MB" => (1024.0 * 1024.0, 128 * 1024),
+        "KB" => (1024.0, 1024),
+        _ => (1.0, 16),
+    };
+    let approx = (val * unit_bytes).round() as u64;
+    Some((approx, tol))
+}
+
+/// Finds an uploaded image in Antigravity's `brain/<session>/.user_uploaded/` folder.
+fn find_agy(paths: &Paths, session: &str, n: u32, context: &str) -> Option<PathBuf> {
+    let dir = paths.home.join(".gemini").join("antigravity-cli").join("brain").join(session).join(".user_uploaded");
+    let mut files: Vec<(PathBuf, u64, std::time::SystemTime)> = std::fs::read_dir(&dir)
+        .ok()?
+        .flatten()
+        .filter_map(|e| {
+            let p = e.path();
+            if !p.is_file() {
+                return None;
+            }
+            let meta = e.metadata().ok()?;
+            let mtime = meta.modified().unwrap_or(std::time::UNIX_EPOCH);
+            Some((p, meta.len(), mtime))
+        })
+        .collect();
+    if files.is_empty() {
+        return None;
+    }
+    // Newest first so ties prefer the most recent upload.
+    files.sort_by(|a, b| b.2.cmp(&a.2).then_with(|| b.0.cmp(&a.0)));
+    if let Some((approx, tol)) = size_hint_bytes(context) {
+        if let Some((p, _, _)) = files.iter().find(|(_, len, _)| len.abs_diff(approx) <= tol) {
+            return Some(p.clone());
+        }
+    }
+    let idx = (n as usize).saturating_sub(1);
+    files.get(idx).or_else(|| files.first()).map(|(p, _, _)| p.clone())
+}
+
 /// The file showing a session's image number n; `context` is the terminal line it's on. Reads the
 /// transcript, which can take a while the first time.
 pub fn find(paths: &Paths, session: &str, n: u32, context: &str) -> Option<PathBuf> {
     let homes = providers::homes(paths);
-    let (file, _) = composer::session_transcript(paths, &homes, session)?;
-    find_in(&file, n, context, &paths.data_dir.join("image-cache"))
+    if let Some((file, _)) = composer::session_transcript(paths, &homes, session) {
+        if let Some(found) = find_in(&file, n, context, &paths.data_dir.join("image-cache")) {
+            return Some(found);
+        }
+    }
+    find_agy(paths, session, n, context)
 }
 
 #[cfg(test)]

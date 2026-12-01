@@ -320,6 +320,13 @@ pub fn t(text: &'static str) -> &'static str {
         "Loading…" => "加载中…",
         "Your changes are lost if you don't save them." => "如果不保存，你的更改将丢失。",
         "Don't save" => "不保存",
+        "Bypass permissions" => "跳过权限",
+        "Ask before editing files or running commands" => "编辑文件和运行命令前先询问",
+        "Auto-approve file edits; ask before commands" => "自动批准文件编辑，运行命令前询问",
+        "Auto-approve edits and safe commands" => "自动批准编辑和安全命令",
+        "Research and plan only" => "仅分析和规划，不修改文件",
+        "Skip all tool permission prompts (--dangerously-skip-permissions)" => "跳过所有工具权限询问，全自动执行",
+        "Couldn't switch mode — try again when Antigravity is idle" => "未能切换模式，请等 Antigravity 空闲后再试",
         _ => ORIGINAL.get(text).copied().unwrap_or(text),
     }
 }

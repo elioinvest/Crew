@@ -40,7 +40,29 @@ pub fn agent_argv_on(config: &Config, paths: &Paths, agent: &str, id: &str, resu
     };
     if agent == "agy" {
         let mut v = vec![command("agyCommand", "agy")];
-        v.extend(split_args(config.str("agyArgs")));
+        let extra = split_args(config.str("agyArgs"));
+        let has_mode_flag = extra.iter().any(|a| {
+            a == "--mode" || a.starts_with("--mode=") || a == "--dangerously-skip-permissions"
+        });
+        if !has_mode_flag {
+            match config.str("agyMode") {
+                "bypassPermissions" => v.push("--dangerously-skip-permissions".into()),
+                "auto" => {
+                    v.push("--mode".into());
+                    v.push("auto".into());
+                }
+                "acceptEdits" => {
+                    v.push("--mode".into());
+                    v.push("accept-edits".into());
+                }
+                "plan" => {
+                    v.push("--mode".into());
+                    v.push("plan".into());
+                }
+                _ => {}
+            }
+        }
+        v.extend(extra);
         if resume {
             v.push("--conversation".into());
             v.push(id.into());
@@ -104,7 +126,7 @@ pub fn shell_command(argv: &[String]) -> Launch {
     }
 }
 
-/// While working, both agents keep a status line above the prompt: Claude "✻ Cogitating… (12s ·
+/// While working, Claude and Codex keep a status line above the prompt: Claude "✻ Cogitating… (12s ·
 /// esc to interrupt)", Codex "• Working (5s • esc to interrupt)". It's gone once the turn ends.
 pub fn is_busy(screen: &[String]) -> bool {
     static STATUS: LazyLock<Regex> =
@@ -112,6 +134,47 @@ pub fn is_busy(screen: &[String]) -> bool {
     let text = screen[screen.len().saturating_sub(14)..].join("
 ");
     text.to_lowercase().contains("esc to interrupt") || STATUS.is_match(&text)
+}
+
+/// agy draws its composer after the transcript, which may leave blank rows below it in inline mode.
+pub fn is_agy_busy(screen: &[String]) -> bool {
+    static CANCEL: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(r"(?i)(?:^|[·•|]\s*|\s{2,}|\(\s*)esc\s+to\s+(?:cancel|interrupt)(?:$|\s|[·•|)])").unwrap()
+    });
+    static SPINNER: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(r"(?i)^[\u2801-\u28ff]\s+(?:thinking|working|generating)(?:\.{3}|…|\s*\(|$)").unwrap()
+    });
+
+    let Some(last) = screen.iter().rposition(|line| !line.trim().is_empty()) else {
+        return false;
+    };
+    let tail = &screen[last.saturating_sub(13)..=last];
+    // These prompts can show "esc to cancel" even while agy is waiting for a selection.
+    if tail.iter().rev().take(6).any(|line| {
+        let line = line.trim_start().to_ascii_lowercase();
+        line.starts_with("↑/↓ navigate")
+            || line.starts_with("↑↓ navigate")
+            || line.starts_with("requesting permission for:")
+            || line.starts_with("do you want to proceed?")
+            || matches!(line.trim_end(), "switch model" | "set effort")
+    }) {
+        return false;
+    }
+
+    for line in tail.iter().rev() {
+        let line = line.trim();
+        if CANCEL.is_match(line) {
+            return true;
+        }
+        // An idle footer supersedes status text left above it in the transcript.
+        if line.to_ascii_lowercase().starts_with("? for shortcuts") {
+            return false;
+        }
+        if SPINNER.is_match(line) {
+            return true;
+        }
+    }
+    false
 }
 
 /// Where a session starts: its folder if that's still there, else the home folder.
@@ -154,6 +217,15 @@ mod tests {
         assert_eq!(agent_argv(&c, &p, "agy", "id3", false, None), ["agy", "--model", "flash"]);
         assert_eq!(agent_argv(&c, &p, "agy", "id3", false, Some("hi\nthere")), ["agy", "--model", "flash", "-i", "hi there"]);
         assert_eq!(agent_argv(&c, &p, "agy", "id3", true, Some("ignored")), ["agy", "--model", "flash", "--conversation", "id3"]);
+
+        let (c, p) = cfg(serde_json::json!({"agyMode":"bypassPermissions"}));
+        assert_eq!(agent_argv(&c, &p, "agy", "id3", true, None), ["agy", "--dangerously-skip-permissions", "--conversation", "id3"]);
+
+        let (c, p) = cfg(serde_json::json!({"agyMode":"auto"}));
+        assert_eq!(agent_argv(&c, &p, "agy", "id3", false, None), ["agy", "--mode", "auto"]);
+
+        let (c, p) = cfg(serde_json::json!({"agyMode":"bypassPermissions","agyArgs":"--mode plan"}));
+        assert_eq!(agent_argv(&c, &p, "agy", "id3", false, None), ["agy", "--mode", "plan"]);
     }
 
     #[test]
@@ -182,6 +254,20 @@ mod tests {
         let mut high = vec![String::new(); 30];
         high[2] = "esc to interrupt".into();
         assert!(!is_busy(&high), "old text higher up doesn't count");
+    }
+
+    #[test]
+    fn agy_busy_uses_live_status_and_ignores_menus() {
+        let busy = |lines: &[&str]| is_agy_busy(&lines.iter().map(|line| (*line).into()).collect::<Vec<_>>());
+        let mut inline = vec!["⣽ Thinking... (3s)", "─────", ">", "─────", "esc to cancel    Gemini"];
+        inline.extend([""; 24]);
+        assert!(busy(&inline));
+        assert!(busy(&["⣽ Working..."]));
+        assert!(busy(&["Queue · Esc to cancel"]));
+        assert!(!busy(&["⣽ Working...", "esc to cancel", "─────", ">", "─────", "? for shortcuts    Gemini"]));
+        assert!(!busy(&["Switch Model", "> Gemini", "↑/↓ Navigate · esc to cancel"]));
+        assert!(!busy(&["Requesting permission for:", "esc to cancel"]));
+        assert!(!busy(&["The hint says esc to cancel the operation."]));
     }
 
     #[test]

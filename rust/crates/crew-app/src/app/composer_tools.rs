@@ -23,7 +23,13 @@ const CODEX_PERMISSIONS: [(&str, &str); 4] = [
     ("Full Access", "Use with caution: edits files outside this workspace and uses the internet without asking"),
     ("Read Only", "Reads workspace files; asks for edits or internet access"),
 ];
-const AGY_MODES: [(&str, &str); 3] = [("manual", "Default"), ("acceptEdits", "Accept edits"), ("plan", "Plan")];
+const AGY_MODES: [(&str, &str, &str); 5] = [
+    ("manual", "Default", "Ask before editing files or running commands"),
+    ("acceptEdits", "Accept edits", "Auto-approve file edits; ask before commands"),
+    ("auto", "Auto", "Auto-approve edits and safe commands"),
+    ("plan", "Plan", "Research and plan only"),
+    ("bypassPermissions", "Bypass permissions", "Skip all tool permission prompts (--dangerously-skip-permissions)"),
+];
 const CLAUDE_ALIASES: [(&str, &str); 4] = [("fable", "Fable 5.1"), ("opus", "Opus 5.5"), ("sonnet", "Sonnet 5.5"), ("haiku", "Haiku 5.5")];
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -42,6 +48,7 @@ pub(super) struct SessionChips {
     pub(super) provider_model: Option<String>,
     pub(super) provider_effort: Option<String>,
     pub(super) codex_permission: Option<String>,
+    pub(super) agy_launch_mode: Option<String>,
     pub(super) queue: Arc<AsyncMutex<()>>,
 }
 
@@ -116,14 +123,25 @@ async fn send_command(term: &Terminal, ex: &BackgroundExecutor, command: &str) {
 }
 
 /// Shift+Tab cycles Claude's and Antigravity's permission modes: press it until the status line says so.
-async fn set_mode(term: &Terminal, ex: &BackgroundExecutor, agent: &str, target: &str) {
+async fn set_mode(term: &Terminal, ex: &BackgroundExecutor, agent: &str, target: &str) -> bool {
     for _ in 0..6 {
-        if composer::read_screen(agent, &term.screen_text()).mode.as_deref() == Some(target) {
-            return;
+        let before = composer::read_screen(agent, &term.screen_text()).mode;
+        if before.as_deref() == Some(target) {
+            return true;
         }
         term.write(b"\x1b[Z");
-        sleep(ex, 400).await;
+        for _ in 0..10 {
+            sleep(ex, 40).await;
+            let now = composer::read_screen(agent, &term.screen_text()).mode;
+            if now.as_deref() == Some(target) {
+                return true;
+            }
+            if now.is_some() && now != before {
+                break;
+            }
+        }
     }
+    composer::read_screen(agent, &term.screen_text()).mode.as_deref() == Some(target)
 }
 
 /// Types one of Antigravity's commands and waits for the menu with this heading.
@@ -342,6 +360,15 @@ impl CrewApp {
             // Its status line names the effort with the model, so a model shown without one has none.
             merged.effort = live.effort.clone();
         }
+        if o.agent == "agy" {
+            if let Some(launch) = &o.chips.agy_launch_mode {
+                // Keep the explicit launch mode (--mode / --dangerously-skip-permissions) unless the
+                // status line reports a different non-default mode (e.g. manual Shift+Tab in terminal).
+                if launch == "bypassPermissions" || matches!(live.mode.as_deref(), None | Some("manual")) {
+                    merged.mode = Some(launch.clone());
+                }
+            }
+        }
         let changed = merged != o.chips.live;
         o.chips.live = merged;
         // A pick stays shown until the status line confirms it: Codex briefly redraws the old
@@ -353,6 +380,9 @@ impl CrewApp {
             }
             if same(&live.effort, &o.chips.picked.effort) {
                 o.chips.picked.effort = None;
+            }
+            if same(&live.mode, &o.chips.picked.mode) {
+                o.chips.picked.mode = None;
             }
         }
         if changed {
@@ -418,7 +448,9 @@ impl CrewApp {
         } else {
             (model, effort)
         };
-        let mode: SharedString = if agent == "agy" && matches!(s.mode.as_deref(), None | Some("manual")) {
+        let mode: SharedString = if agent == "agy" && matches!(s.mode.as_deref(), Some("bypassPermissions")) {
+            t("Bypass permissions").into()
+        } else if agent == "agy" && matches!(s.mode.as_deref(), None | Some("manual")) {
             t("Default").into()
         } else if let Some(p) = chips.codex_permission.as_ref().filter(|_| codex) {
             crate::i18n::lookup(p).map_or_else(|| p.clone().into(), Into::into)
@@ -651,19 +683,50 @@ impl CrewApp {
                 .collect();
         }
         let current = o.chips.current().mode;
-        let agent = if o.agent == "agy" { "agy" } else { "claude" };
-        let modes: &[(&str, &str)] = if agent == "agy" { &AGY_MODES } else { &CLAUDE_MODES };
-        modes
+        if o.agent == "agy" {
+            let active_mode = current.as_deref().unwrap_or("manual");
+            return AGY_MODES
+                .iter()
+                .map(|(mode, label, hint)| {
+                    let on = active_mode == *mode || (*mode == "manual" && active_mode == "default");
+                    entry(*label, move |app, window, cx| {
+                        app.save_setting("agyMode", json!(mode));
+                        if on {
+                            return;
+                        }
+                        // Relaunch/resume the conversation with --mode / --dangerously-skip-permissions
+                        // so every mode switches reliably instead of depending on ConPTY Shift+Tab.
+                        app.restart_active(window, cx);
+                    })
+                    .hint(t(hint))
+                    .checked(on)
+                })
+                .collect();
+        }
+        CLAUDE_MODES
             .iter()
             .map(|(mode, label)| {
                 let on = current.as_deref() == Some(*mode) || (*mode == "manual" && current.as_deref() == Some("default"));
                 entry(*label, move |app, _, cx| {
                     let Some(o) = app.by_key(key) else { return };
                     let (term, queue) = (o.view.read(cx).term.clone(), o.chips.queue.clone());
-                    cx.spawn(async move |_, cx| {
+                    if let Some(c) = app.chips_of(key) {
+                        c.picked.mode = Some((*mode).to_string());
+                    }
+                    cx.notify();
+                    cx.spawn(async move |this, cx| {
                         let _turn = queue.lock().await;
                         let ex = cx.background_executor().clone();
-                        set_mode(&term, &ex, agent, mode).await;
+                        let ok = set_mode(&term, &ex, "claude", mode).await;
+                        let _ = this.update(cx, |app, cx| {
+                            if let Some(c) = app.chips_of(key) {
+                                if ok {
+                                    c.live.mode = Some((*mode).to_string());
+                                }
+                                c.picked.mode = None;
+                            }
+                            cx.notify();
+                        });
                     })
                     .detach();
                 })

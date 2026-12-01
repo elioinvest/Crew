@@ -6,9 +6,17 @@ use std::sync::LazyLock;
 use regex::Regex;
 
 static WEB: LazyLock<Regex> = LazyLock::new(|| Regex::new(r#"(https?|HTTPS?)://[^\s"'!*(){}|\\^<>`]*[^\s"':,.!?{}|\\^~\[\]`()<>]"#).unwrap());
-// file:///… links, and Windows paths that end in a file extension ("C:\dir\out.png").
-static FILE: LazyLock<Regex> = LazyLock::new(|| Regex::new(r#"file:///[^\s"'<>`]+|[A-Za-z]:[\\/](?:[^\s"'<>`|*?\\/]+[\\/])*[^\s"'<>`|*?\\/]+\.[A-Za-z0-9]{1,8}"#).unwrap());
+// file:///… links, quoted Windows paths, and unquoted Windows paths (allowing single spaces in
+// directory names like "Claude Terminal") that end in a file extension.
+static FILE: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(
+        r#"file:///[^\s"'<>`]+|"[A-Za-z]:[\\/][^"\r\n]+\.[A-Za-z0-9]{1,8}"|[A-Za-z]:[\\/](?:[^\s"'<>`|*?\\/:]+(?: [^\s"'<>`|*?\\/:]+)*[\\/])*[^\s"'<>`|*?\\/:]+\.[A-Za-z0-9]{1,8}"#,
+    )
+    .unwrap()
+});
 static IMAGE: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"\[Image #(\d+)\]").unwrap());
+static AGY_ATTACHMENT: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"\[Attachment:\s*([^\]]+)\]").unwrap());
+static AGY_IMAGES: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"\b(\d+)\s+image\(s\)(?:\s*\([^)]+\))?").unwrap());
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum LinkTarget {
@@ -36,9 +44,18 @@ pub fn find_links(text: &str) -> Vec<TextLink> {
         links.push(TextLink { start: chars_to(m.start()), end: chars_to(m.end()), target: LinkTarget::Web(m.as_str().to_string()) });
     }
     for m in FILE.find_iter(text) {
-        // Trailing punctuation isn't part of the path.
-        let raw = m.as_str().trim_end_matches(['.', ',', ';', ':', ')', ']', '}', '\'', '"', '`']);
-        links.push(TextLink { start: chars_to(m.start()), end: chars_to(m.start() + raw.len()), target: LinkTarget::File(raw.to_string()) });
+        let matched = m.as_str();
+        let (offset, raw) = if matched.starts_with('"') && matched.ends_with('"') && matched.len() >= 2 {
+            (1, &matched[1..matched.len() - 1])
+        } else {
+            // Trailing punctuation isn't part of the path.
+            (0, matched.trim_end_matches(['.', ',', ';', ':', ')', ']', '}', '\'', '"', '`']))
+        };
+        links.push(TextLink {
+            start: chars_to(m.start() + offset),
+            end: chars_to(m.start() + offset + raw.len()),
+            target: LinkTarget::File(raw.to_string()),
+        });
     }
     let mut context = None;
     for c in IMAGE.captures_iter(text) {
@@ -46,6 +63,35 @@ pub fn find_links(text: &str) -> Vec<TextLink> {
         let Ok(n) = c[1].parse() else { continue };
         let context = context.get_or_insert_with(|| IMAGE.replace_all(text, " ").into_owned()).clone();
         links.push(TextLink { start: chars_to(m.start()), end: chars_to(m.end()), target: LinkTarget::Image { n, context } });
+    }
+    let mut agy_idx = 0u32;
+    for c in AGY_ATTACHMENT.captures_iter(text) {
+        let m = c.get(0).unwrap();
+        let name = c[1].trim().to_lowercase();
+        let is_img = name.starts_with("image")
+            || [".png", ".jpg", ".jpeg", ".gif", ".webp", ".bmp"].iter().any(|ext| name.ends_with(ext));
+        if !is_img {
+            continue;
+        }
+        agy_idx += 1;
+        let ctx = AGY_ATTACHMENT.replace_all(text, " ").into_owned();
+        links.push(TextLink {
+            start: chars_to(m.start()),
+            end: chars_to(m.end()),
+            target: LinkTarget::Image { n: agy_idx, context: ctx },
+        });
+    }
+    for c in AGY_IMAGES.captures_iter(text) {
+        let m = c.get(0).unwrap();
+        let Ok(n) = c[1].parse::<u32>() else { continue };
+        if n == 0 {
+            continue;
+        }
+        links.push(TextLink {
+            start: chars_to(m.start()),
+            end: chars_to(m.end()),
+            target: LinkTarget::Image { n: 1, context: m.as_str().to_string() },
+        });
     }
     links
 }
@@ -109,6 +155,14 @@ mod tests {
         assert_eq!(targets("file:///C:/a%20b/c.png, next"), [LinkTarget::File("file:///C:/a%20b/c.png".into())]);
         let l = &find_links(r"好的 C:\a.txt")[0];
         assert_eq!((l.start, l.end), (3, 11), "positions count characters, not bytes");
+        assert_eq!(
+            targets(r"C:\Users\Administrator\AppData\Roaming\Claude Terminal\attachments\pasted-20261127-174032-2228a8.png 很明显"),
+            [LinkTarget::File(r"C:\Users\Administrator\AppData\Roaming\Claude Terminal\attachments\pasted-20261127-174032-2228a8.png".into())]
+        );
+        assert_eq!(
+            targets(r#"see "C:\Users\me\my dir\my shot.png" here"#),
+            [LinkTarget::File(r"C:\Users\me\my dir\my shot.png".into())]
+        );
     }
 
     #[test]
@@ -116,6 +170,10 @@ mod tests {
         assert_eq!(targets("go to https://a.com/x?y=1, then"), [LinkTarget::Web("https://a.com/x?y=1".into())]);
         assert_eq!(targets("(http://127.0.0.1:7788/)"), [LinkTarget::Web("http://127.0.0.1:7788/".into())]);
         assert_eq!(targets("[Image #3] look"), [LinkTarget::Image { n: 3, context: "  look".into() }]);
+        assert_eq!(
+            targets("▸ 📎 1 image(s) (32 KB)  (ctrl+o to expand)"),
+            [LinkTarget::Image { n: 1, context: "1 image(s) (32 KB)".into() }]
+        );
     }
 
     #[test]

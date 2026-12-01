@@ -10,10 +10,12 @@ use super::attachments::is_image_path;
 use super::overlays::ToastKind;
 use super::*;
 
+use crate::terminal_view::HoverImageTarget;
+
 #[derive(Default)]
 pub(super) struct ImageHover {
     /// What's asked for: a later answer to an earlier hover doesn't count.
-    wanted: Option<(u64, u32, String)>,
+    wanted: Option<(u64, HoverImageTarget)>,
     shown: Option<(PathBuf, Point<Pixels>)>,
 }
 
@@ -57,25 +59,34 @@ impl CrewApp {
         cx.notify();
     }
 
-    pub(super) fn on_terminal_image_hover(&mut self, key: u64, hover: Option<(u32, String, Point<Pixels>)>, cx: &mut Context<Self>) {
-        let Some((n, context, at)) = hover else {
+    pub(super) fn on_terminal_image_hover(&mut self, key: u64, hover: Option<(HoverImageTarget, Point<Pixels>)>, cx: &mut Context<Self>) {
+        let Some((target, at)) = hover else {
             self.image_hover = ImageHover::default();
             cx.notify();
             return;
         };
-        let wanted = (key, n, context.clone());
-        self.image_hover = ImageHover { wanted: Some(wanted.clone()), shown: None };
-        let finding = self.image_for(key, n, context, cx);
-        cx.spawn(async move |this, cx| {
-            let found = finding.await;
-            let _ = this.update(cx, |app, cx| {
-                if app.image_hover.wanted.as_ref() == Some(&wanted) {
-                    app.image_hover.shown = found.map(|path| (path, at));
-                    cx.notify();
-                }
-            });
-        })
-        .detach();
+        let wanted = (key, target.clone());
+        match target {
+            HoverImageTarget::File(path) => {
+                let shown = path.is_file().then_some((path, at));
+                self.image_hover = ImageHover { wanted: Some(wanted), shown };
+                cx.notify();
+            }
+            HoverImageTarget::Indexed(n, context) => {
+                self.image_hover = ImageHover { wanted: Some(wanted.clone()), shown: None };
+                let finding = self.image_for(key, n, context, cx);
+                cx.spawn(async move |this, cx| {
+                    let found = finding.await;
+                    let _ = this.update(cx, |app, cx| {
+                        if app.image_hover.wanted.as_ref() == Some(&wanted) {
+                            app.image_hover.shown = found.map(|path| (path, at));
+                            cx.notify();
+                        }
+                    });
+                })
+                .detach();
+            }
+        }
     }
 
     /// The transcript has it once the agent wrote it down; until then, the images this box sent.
@@ -83,7 +94,11 @@ impl CrewApp {
     fn image_for(&self, key: u64, n: u32, context: String, cx: &mut Context<Self>) -> Task<Option<PathBuf>> {
         let Some(o) = self.by_key(key) else { return Task::ready(None) };
         let at = (n as usize).saturating_sub(1);
-        let sent = if o.agent == "codex" { o.sent_images.iter().rev().find(|m| m.len() >= n as usize).and_then(|m| m.get(at)).cloned() } else { o.sent_images.iter().flatten().nth(at).cloned() };
+        let sent = if o.agent == "codex" || o.agent == "agy" {
+            o.sent_images.iter().rev().find(|m| m.len() >= n as usize).and_then(|m| m.get(at)).cloned()
+        } else {
+            o.sent_images.iter().flatten().nth(at).cloned()
+        };
         let (paths, session) = (self.paths.clone(), o.id.clone());
         cx.background_spawn(async move { images::find(&paths, &session, n, &context).or(sent) })
     }

@@ -650,21 +650,36 @@ pub fn read_screen(agent: &str, lines: &[String]) -> Settings {
     if agent == "agy" {
         // "? for shortcuts      Gemini 3.8 Flash · high", or "Plan mode: … (shift+tab to cycle)" on the left.
         static RIGHT: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"\s{2,}(\S[^·]*?)(?:\s+·\s+(minimal|low|medium|high|xhigh|max))?\s*$").unwrap());
+        let is_agy_status = |l: &str| {
+            let lower = l.to_lowercase();
+            lower.contains("? for shortcuts")
+                || lower.contains("shift+tab to cycle")
+                || lower.contains("plan mode:")
+                || lower.contains("accept-edits mode:")
+                || lower.contains("accept edits mode:")
+                || lower.contains("auto mode:")
+                || lower.contains("best-of-n mode:")
+                || lower.contains("bypass permissions")
+                || lower.contains("skip permissions")
+        };
         // It draws below what's been said, not at the window's foot, so the lowest one counts.
-        let Some(at) = lines.iter().rposition(|l| l.contains("? for shortcuts") || l.contains("(shift+tab to cycle)")) else { return live };
-        // In a narrow pane the model wraps onto the line below, which is otherwise empty.
+        let Some(at) = lines.iter().rposition(|l| is_agy_status(l)) else { return live };
+        // In a narrow pane the mode hint or model wraps onto the line below, which is otherwise empty.
         let status = match lines.get(at + 1).filter(|l| !l.trim().is_empty()) {
             Some(rest) => format!("{}{}", lines[at].trim_end_matches(' '), rest.trim_end()),
             None => lines[at].clone(),
         };
+        let lower_status = status.to_lowercase();
         live.mode = Some(
-            if status.contains("Plan mode:") {
+            if lower_status.contains("bypass permissions") || lower_status.contains("skip permissions") {
+                "bypassPermissions"
+            } else if lower_status.contains("plan mode:") {
                 "plan"
-            } else if status.contains("Accept-edits mode:") {
+            } else if lower_status.contains("accept-edits mode:") || lower_status.contains("accept edits mode:") {
                 "acceptEdits"
-            } else if status.contains("Auto mode:") {
+            } else if lower_status.contains("auto mode:") {
                 "auto"
-            } else if status.contains("Best-of-N mode:") {
+            } else if lower_status.contains("best-of-n mode:") {
                 "bestOfN"
             } else {
                 "manual"
@@ -975,6 +990,9 @@ pub fn delete_session(paths: &Paths, homes: &[ProviderHome], id: &str, agent: &s
     if !looks_like_id(id) {
         return Err("Not a session ID.".to_string());
     }
+    if agent == "agy" {
+        return crate::agy::delete(paths, id, was_running);
+    }
     if agent != "codex" {
         let file = claude_session_file(paths, homes, id).ok_or("The session's file wasn't found.")?;
         trash::delete(&file).map_err(|e| e.to_string())?;
@@ -1102,6 +1120,13 @@ mod tests {
         let wrapped = vec!["Plan mode: research & plan only (shift+tab to cycle)  Gemini 3.".to_string(), "8 Flash · low".to_string()];
         let s = read_screen("agy", &wrapped);
         assert_eq!((s.model.as_deref(), s.effort.as_deref(), s.mode.as_deref()), (Some("Gemini 3.8 Flash"), Some("low"), Some("plan")));
+        let wrapped_mode = vec![
+            "? for shortcuts                     Gemini 4 Neon · medium".to_string(),
+            "Auto mode: edits & safe commands auto-approved (shift+tab to".to_string(),
+            "cycle)  Gemini 4 Neon · medium".to_string(),
+        ];
+        let s = read_screen("agy", &wrapped_mode);
+        assert_eq!((s.model.as_deref(), s.effort.as_deref(), s.mode.as_deref()), (Some("Gemini 4 Neon"), Some("medium"), Some("auto")));
     }
 
     #[test]

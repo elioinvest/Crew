@@ -131,6 +131,99 @@ fn models_text(command: &str) -> Option<String> {
     Some(String::from_utf8_lossy(&out.stdout).into_owned())
 }
 
+/// Deletes a conversation as Antigravity keeps it: its database, its brain folder and its annotations
+/// go to the Recycle Bin, and its row leaves the index (the list Crew and Antigravity's /resume read).
+/// A conversation that was just stopped can hold its files for a moment while agy exits.
+pub fn delete(paths: &Paths, id: &str, was_running: bool) -> Result<(), String> {
+    let home = paths.home.join(".gemini").join("antigravity-cli");
+    let files = [home.join("conversations").join(format!("{id}.db")), home.join("brain").join(id), home.join("annotations").join(format!("{id}.pbtxt"))];
+    let mut last = String::new();
+    for attempt in 0..4 {
+        if was_running || attempt > 0 {
+            std::thread::sleep(std::time::Duration::from_secs(1));
+        }
+        last.clear();
+        for f in files.iter().filter(|f| f.exists()) {
+            if let Err(e) = trash::delete(f) {
+                last = e.to_string();
+            }
+        }
+        if last.is_empty() {
+            break;
+        }
+    }
+    if !last.is_empty() {
+        return Err(format!("Antigravity's files for it couldn't be moved to the Recycle Bin: {last}"));
+    }
+    // agy rebuilds its list from its summary store when it starts: the entry goes from there too.
+    remove_from_summary_store(&home.join("jetbox_summaries_proto.pb"), id).map_err(|e| format!("It was removed, but Antigravity's summary store couldn't be updated: {e}"))?;
+    remove_from_index(&index(paths), id).map_err(|e| format!("It was removed, but Antigravity's list of conversations couldn't be updated: {e}"))
+}
+
+fn varint(b: &[u8], at: &mut usize) -> Option<u64> {
+    let (mut value, mut shift) = (0u64, 0);
+    loop {
+        let byte = *b.get(*at)?;
+        *at += 1;
+        value |= u64::from(byte & 0x7f) << shift;
+        if byte < 0x80 {
+            return Some(value);
+        }
+        shift += 7;
+        if shift > 63 {
+            return None;
+        }
+    }
+}
+
+/// The summary store is a protobuf list: field 1 repeated, each entry's own field 1 its conversation
+/// ID. The entry for `id` is dropped and everything else is written back byte for byte. A file that
+/// doesn't read that way is left alone.
+fn remove_from_summary_store(file: &Path, id: &str) -> Result<(), String> {
+    let Ok(bytes) = std::fs::read(file) else { return Ok(()) };
+    let kept = without_entry(&bytes, id).ok_or("it isn't laid out as expected, so it was left alone")?;
+    if kept.len() == bytes.len() {
+        return Ok(());
+    }
+    let tmp = file.with_extension("pb.crew-tmp");
+    std::fs::write(&tmp, &kept).map_err(|e| e.to_string())?;
+    std::fs::rename(&tmp, file).map_err(|e| e.to_string())
+}
+
+fn without_entry(bytes: &[u8], id: &str) -> Option<Vec<u8>> {
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut at = 0;
+    while at < bytes.len() {
+        let start = at;
+        let key = varint(bytes, &mut at)?;
+        if key & 7 != 2 {
+            return None; // only length-delimited entries at the top
+        }
+        let len = usize::try_from(varint(bytes, &mut at)?).ok()?;
+        let body = bytes.get(at..at.checked_add(len)?)?;
+        at += len;
+        // The entry's first field: tag 0x0a, length, then the ID.
+        let mine = key >> 3 == 1 && body.first() == Some(&0x0a) && body.get(1).map(|l| usize::from(*l)) == Some(id.len()) && body.get(2..2 + id.len()) == Some(id.as_bytes());
+        if !mine {
+            out.extend_from_slice(&bytes[start..at]);
+        }
+    }
+    Some(out)
+}
+
+fn remove_from_index(db: &Path, id: &str) -> rusqlite::Result<()> {
+    if !db.exists() {
+        return Ok(());
+    }
+    let conn = Connection::open(db)?;
+    conn.busy_timeout(std::time::Duration::from_secs(5))?;
+    conn.execute("DELETE FROM conversation_summaries WHERE conversation_id = ?1", [id])?;
+    // Search and parent links, where this version has them.
+    let _ = conn.execute("DELETE FROM conversation_parents WHERE conversation_id = ?1 OR parent_id = ?1", [id]);
+    let _ = conn.execute("DELETE FROM conversations_fts WHERE conversation_id = ?1", [id]);
+    Ok(())
+}
+
 /// The conversations to list: the top-level ones that were started from a folder and have had a
 /// prompt. Sub-agents' conversations aren't ones to resume.
 pub fn sessions(paths: &Paths) -> Vec<Session> {
@@ -152,8 +245,13 @@ fn read(db: &Path) -> rusqlite::Result<Vec<Session>> {
     let rows = q.query_map([], |r| {
         Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?, r.get::<_, String>(2)?, r.get::<_, Option<String>>(3)?, r.get::<_, String>(4)?))
     })?;
+    // A conversation is its database: a row without one was deleted, and agy may list it again.
+    let conversations = db.with_file_name("conversations");
     let mut out = Vec::new();
     for (id, title, preview, modified, uris) in rows.flatten() {
+        if conversations.is_dir() && !conversations.join(format!("{id}.db")).exists() {
+            continue;
+        }
         let Some(cwd) = first_folder(&uris) else { continue };
         let title = [title, preview].into_iter().map(|t| t.split_whitespace().collect::<Vec<_>>().join(" ")).find(|t| !t.is_empty());
         out.push(Session {
@@ -191,6 +289,49 @@ mod tests {
         let got = group_models(text);
         let want = |label: &str, efforts: &[&str]| AgyModel { label: label.into(), efforts: efforts.iter().map(|e| e.to_string()).collect() };
         assert_eq!(got, [want("Gemini 3.8 Flash", &["low", "medium", "high"]), want("Claude Sonnet 4.6 (Thinking)", &[]), want("GPT-OSS 120B", &["medium"])]);
+    }
+
+    #[test]
+    fn deleting_removes_the_files_and_the_index_row() {
+        let d = std::env::temp_dir().join(format!("crew-agy-del-{}", uuid::Uuid::new_v4()));
+        let paths = Paths { home: d.clone(), data_dir: d.join("data"), codex_home: d.join(".codex") };
+        let home = d.join(".gemini/antigravity-cli");
+        let (gone, kept) = ("aaaaaaaa-1111-2222-3333-444444444444", "bbbbbbbb-1111-2222-3333-444444444444");
+        for id in [gone, kept] {
+            std::fs::create_dir_all(home.join("brain").join(id).join("logs")).unwrap();
+            std::fs::create_dir_all(home.join("conversations")).unwrap();
+            std::fs::create_dir_all(home.join("annotations")).unwrap();
+            std::fs::write(home.join("conversations").join(format!("{id}.db")), "x").unwrap();
+            std::fs::write(home.join("annotations").join(format!("{id}.pbtxt")), "x").unwrap();
+        }
+        let c = Connection::open(index(&paths)).unwrap();
+        c.execute_batch("CREATE TABLE conversation_summaries (conversation_id text, title text NOT NULL DEFAULT '', preview text NOT NULL DEFAULT '', step_count integer NOT NULL DEFAULT 0, last_modified_time datetime NOT NULL, workspace_uris text NOT NULL, parent_conversation_id text NOT NULL DEFAULT '', nesting_depth integer NOT NULL DEFAULT 0);").unwrap();
+        for id in [gone, kept] {
+            c.execute("INSERT INTO conversation_summaries VALUES (?1, 't', '', 2, '2026-11-19 23:09:53+08:00', 'file:///d:/w', '', 0)", [id]).unwrap();
+        }
+        drop(c);
+        // The summary store: one entry per conversation, {1: id, 2: summary}.
+        let entry = |id: &str, summary: &[u8]| {
+            let mut body = vec![0x0a, id.len() as u8];
+            body.extend_from_slice(id.as_bytes());
+            body.extend_from_slice(&[0x12, summary.len() as u8]);
+            body.extend_from_slice(summary);
+            let mut e = vec![0x0a, body.len() as u8];
+            e.extend(body);
+            e
+        };
+        let store = home.join("jetbox_summaries_proto.pb");
+        std::fs::write(&store, [entry(gone, b"one"), entry(kept, b"two")].concat()).unwrap();
+        delete(&paths, gone, false).unwrap();
+        assert_eq!(std::fs::read(&store).unwrap(), entry(kept, b"two"), "only its entry leaves the summary store");
+        // If agy lists it again anyway, Crew doesn't: its conversation is gone.
+        let c = Connection::open(index(&paths)).unwrap();
+        c.execute("INSERT INTO conversation_summaries VALUES (?1, 't', '', 2, '2026-11-19 23:09:53+08:00', 'file:///d:/w', '', 0)", [gone]).unwrap();
+        drop(c);
+        assert!(!home.join("brain").join(gone).exists() && !home.join("conversations").join(format!("{gone}.db")).exists() && !home.join("annotations").join(format!("{gone}.pbtxt")).exists());
+        assert!(home.join("brain").join(kept).exists() && home.join("conversations").join(format!("{kept}.db")).exists());
+        let ids: Vec<String> = read(&index(&paths)).unwrap().into_iter().map(|s| s.id).collect();
+        assert_eq!(ids, [kept]);
     }
 
     #[test]

@@ -5,7 +5,7 @@ use std::ops::Range;
 use std::sync::Arc;
 use std::time::Duration;
 
-use crew_core::agents::is_busy;
+use crew_core::agents::{is_agy_busy, is_busy};
 use crew_core::links::{self, LinkTarget};
 use crew_term::{CellView, CursorKind, Mode, Palette, Screen, TermEvent, Terminal};
 use gpui::{
@@ -82,6 +82,7 @@ pub struct TerminalView {
     exited: bool,
     palette: Palette,
     busy: bool,
+    detect_busy: fn(&[String]) -> bool,
     screen_read_pending: bool,
     /// Where the mouse is over this terminal, and the link under it.
     mouse: Option<Point<Pixels>>,
@@ -109,6 +110,12 @@ struct HoverLink {
     cells: Vec<(usize, usize, usize)>,
 }
 
+#[derive(Clone, PartialEq)]
+pub enum HoverImageTarget {
+    Indexed(u32, String),
+    File(std::path::PathBuf),
+}
+
 pub enum TerminalEvent {
     Exited,
     /// Enter was pressed after it stopped: bring it back.
@@ -117,8 +124,8 @@ pub enum TerminalEvent {
     Busy(bool),
     /// A link was clicked, with Ctrl or without.
     OpenLink(LinkTarget, bool),
-    /// The mouse went onto an "[Image #N]", with its line's text; or off it.
-    HoverImage(Option<(u32, String, Point<Pixels>)>),
+    /// The mouse went onto an "[Image #N]" or image file path, or off it.
+    HoverImage(Option<(HoverImageTarget, Point<Pixels>)>),
     /// A selection went to the clipboard.
     Copied,
 }
@@ -126,7 +133,7 @@ pub enum TerminalEvent {
 impl gpui::EventEmitter<TerminalEvent> for TerminalView {}
 
 impl TerminalView {
-    pub fn new(term: Arc<Terminal>, palette: Palette, font_size: f32, cx: &mut Context<Self>) -> Self {
+    pub fn new(term: Arc<Terminal>, palette: Palette, font_size: f32, agent: &str, cx: &mut Context<Self>) -> Self {
         let events = term.events.clone();
         let watched = term.clone();
         // Screen updates arrive in bursts: a frame's worth at a time is all that can be seen.
@@ -174,6 +181,7 @@ impl TerminalView {
             exited: false,
             palette,
             busy: false,
+            detect_busy: if agent == "agy" { is_agy_busy } else { is_busy },
             screen_read_pending: false,
             mouse: None,
             hover: None,
@@ -204,7 +212,7 @@ impl TerminalView {
             cx.background_executor().timer(Duration::from_millis(400)).await;
             let _ = this.update(cx, |v, cx| {
                 v.screen_read_pending = false;
-                let busy = !v.exited && is_busy(&v.term.screen_text());
+                let busy = !v.exited && (v.detect_busy)(&v.term.screen_text());
                 if busy != v.busy {
                     v.busy = busy;
                     cx.emit(TerminalEvent::Busy(busy));
@@ -341,14 +349,21 @@ impl TerminalView {
             return;
         }
         let image = |l: &Option<HoverLink>| match l.as_ref().map(|l| &l.target) {
-            Some(LinkTarget::Image { n, context }) => Some((*n, context.clone())),
+            Some(LinkTarget::Image { n, context }) => Some(HoverImageTarget::Indexed(*n, context.clone())),
+            Some(LinkTarget::File(link)) => {
+                let path = std::path::PathBuf::from(links::file_path_of(link));
+                let is_img = path.extension().is_some_and(|e| {
+                    ["png", "jpg", "jpeg", "gif", "webp", "bmp"].contains(&e.to_string_lossy().to_lowercase().as_str())
+                });
+                is_img.then_some(HoverImageTarget::File(path))
+            }
             _ => None,
         };
         let (before, now) = (image(&self.hover), image(&link));
         self.hover = link;
         if before != now {
             let at = self.mouse.unwrap_or_default();
-            cx.emit(TerminalEvent::HoverImage(now.map(|(n, context)| (n, context, at))));
+            cx.emit(TerminalEvent::HoverImage(now.map(|target| (target, at))));
         }
         cx.notify();
     }
@@ -529,6 +544,26 @@ impl TerminalView {
         }
     }
 
+    fn finish_selection(&mut self, cx: &mut Context<Self>) {
+        if !self.selecting {
+            return;
+        }
+        self.keep_selection();
+        self.selecting = false;
+        // Copied as soon as it's made: the agents redraw their screens all the time, and a
+        // redraw over the selection takes it away before Ctrl+C would come.
+        match self.term.selected_text() {
+            Some(text) => {
+                cx.write_to_clipboard(ClipboardItem::new_string(text));
+                cx.emit(TerminalEvent::Copied);
+            }
+            // A click without a drag selects nothing.
+            None => self.term.clear_selection(),
+        }
+        self.refresh_hover(cx);
+        cx.notify();
+    }
+
     fn on_mouse_up(&mut self, e: &MouseUpEvent, _window: &mut Window, cx: &mut Context<Self>) {
         if std::mem::take(&mut self.swallow_up) {
             return;
@@ -554,22 +589,7 @@ impl TerminalView {
             self.mouse_report(button, col, row, false);
             return;
         }
-        if self.selecting {
-            self.keep_selection();
-            self.selecting = false;
-            // Copied as soon as it's made: the agents redraw their screens all the time, and a
-            // redraw over the selection takes it away before Ctrl+C would come.
-            match self.term.selected_text() {
-                Some(text) => {
-                    cx.write_to_clipboard(ClipboardItem::new_string(text));
-                    cx.emit(TerminalEvent::Copied);
-                }
-                // A click without a drag selects nothing.
-                None => self.term.clear_selection(),
-            }
-            self.refresh_hover(cx);
-            cx.notify();
-        }
+        self.finish_selection(cx);
     }
 
     fn on_scroll(&mut self, e: &ScrollEvent, _window: &mut Window, cx: &mut Context<Self>) {
@@ -1009,6 +1029,7 @@ impl Element for TerminalElement {
                 tint.a = if active { 0.42 } else { 0.2 };
                 window.paint_quad(fill(area, tint).corner_radii(px(BAR_WIDTH / 2.)));
             }
+            let selecting = view.selecting;
             if dragging {
                 let moving = self.view.clone();
                 window.on_mouse_event(move |e: &MouseMoveEvent, phase, _, cx| {
@@ -1024,6 +1045,15 @@ impl Element for TerminalElement {
                             v.program_drag = None;
                             cx.notify();
                         });
+                    }
+                });
+            }
+            if selecting {
+                // Releasing the mouse outside the terminal still finishes and copies the selection.
+                let letting_go = self.view.clone();
+                window.on_mouse_event(move |e: &MouseUpEvent, phase, _, cx| {
+                    if phase == gpui::DispatchPhase::Bubble && e.button == MouseButton::Left {
+                        letting_go.update(cx, |v, cx| v.finish_selection(cx));
                     }
                 });
             }
