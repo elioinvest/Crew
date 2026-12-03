@@ -61,37 +61,273 @@ impl CrewApp {
         self.rescan(cx);
     }
 
+    pub(super) fn session_key(agent: &str, id: &str) -> String {
+        format!("{agent}:{id}")
+    }
+
+    pub(super) fn is_session_pinned(&self, agent: &str, id: &str) -> bool {
+        let key = Self::session_key(agent, id);
+        self.config.list("pinnedSessions").iter().any(|k| k == &key)
+    }
+
+    pub(super) fn is_session_archived(&self, agent: &str, id: &str) -> bool {
+        let key = Self::session_key(agent, id);
+        self.config.list("archivedSessions").iter().any(|k| k == &key)
+    }
+
+    pub(super) fn is_session_pending(&self, session: &Session) -> bool {
+        if session.agent == crew_core::harness::AGENT {
+            crew_core::harness::log_file(&self.paths, &session.id).is_none()
+        } else {
+            session.file.as_os_str().is_empty()
+        }
+    }
+
+    pub(super) fn toggle_pin_session(&mut self, agent: &str, id: &str, cx: &mut Context<Self>) {
+        if self.is_session_archived(agent, id) {
+            return;
+        }
+        let key = Self::session_key(agent, id);
+        let mut pinned = self.config.list("pinnedSessions");
+        if let Some(pos) = pinned.iter().position(|k| k == &key) {
+            pinned.remove(pos);
+            self.save_setting("pinnedSessions", json!(pinned));
+            self.toast(t("Session unpinned"), ToastKind::Plain, cx);
+        } else {
+            pinned.insert(0, key);
+            self.save_setting("pinnedSessions", json!(pinned));
+            self.toast(t("Session pinned"), ToastKind::Ok, cx);
+        }
+        cx.notify();
+    }
+
+    pub(super) fn toggle_archive_session(&mut self, agent: &str, id: &str, window: &mut Window, cx: &mut Context<Self>) {
+        let key = Self::session_key(agent, id);
+        let mut archived = self.config.list("archivedSessions");
+        if let Some(pos) = archived.iter().position(|k| k == &key) {
+            archived.remove(pos);
+            self.save_setting("archivedSessions", json!(archived));
+            self.toast(t("Session unarchived"), ToastKind::Ok, cx);
+        } else {
+            archived.insert(0, key.clone());
+            self.save_setting("archivedSessions", json!(archived));
+            // Archived sessions are unpinned (matching DeepSeek Harness).
+            let mut pinned = self.config.list("pinnedSessions");
+            if let Some(p) = pinned.iter().position(|k| k == &key) {
+                pinned.remove(p);
+                self.save_setting("pinnedSessions", json!(pinned));
+            }
+            if agent == crew_core::harness::AGENT {
+                if let Some(ckey) = self.harness_chat_key(id) {
+                    self.close_harness_chat(ckey, cx);
+                }
+            } else if let Some(okey) = self.open.iter().find(|o| o.id == id && o.agent == agent).map(|o| o.key) {
+                self.close_session(okey, window, cx);
+            }
+            self.toast(t("Session archived"), ToastKind::Plain, cx);
+        }
+        cx.notify();
+    }
+
+    pub(super) fn fork_session(&mut self, session: &Session, project: &Path, window: &mut Window, cx: &mut Context<Self>) {
+        let cwd = session.cwd.clone().unwrap_or_else(|| project.to_path_buf());
+        if session.agent == crew_core::harness::AGENT {
+            match crew_core::harness::fork_session(&self.paths, &session.id) {
+                Ok(new_id) => {
+                    self.open_harness_session(&new_id, cwd, window, cx);
+                    self.rescan(cx);
+                    self.toast(t("Session forked"), ToastKind::Ok, cx);
+                }
+                Err(why) => self.toast(format!("{} {why}", t("Couldn't fork the session.")), ToastKind::Error, cx),
+            }
+            return;
+        }
+        if session.agent == "agy" {
+            match crew_core::agy::fork(&self.paths, &session.id) {
+                Ok(new_id) => {
+                    let title = session.title.as_ref().map(|s| format!("{s} (Fork)"));
+                    self.start("agy", new_id, cwd, title, true, None, None, window, cx);
+                    self.rescan(cx);
+                    self.toast(t("Session forked"), ToastKind::Ok, cx);
+                }
+                Err(why) => self.toast(format!("{} {why}", t("Couldn't fork the session.")), ToastKind::Error, cx),
+            }
+            return;
+        }
+        if session.agent == "claude" || session.agent == "codex" {
+            self.fork_pty_session(session, project, window, cx);
+            self.toast(t("Session forked"), ToastKind::Ok, cx);
+        }
+    }
+
+    fn focused_session_info(&self) -> Option<(Session, PathBuf)> {
+        if let Some((id, cwd)) = self.active_harness_session() {
+            for p in &self.projects {
+                if let Some(s) = p.sessions.iter().find(|s| s.id == id && s.agent == crew_core::harness::AGENT) {
+                    return Some((s.clone(), p.path.clone()));
+                }
+            }
+            return Some((
+                Session {
+                    id,
+                    agent: crew_core::harness::AGENT.into(),
+                    file: PathBuf::new(),
+                    cwd: Some(cwd.clone()),
+                    branch: None,
+                    title: None,
+                    mtime: 0.,
+                    size: 0,
+                    provider: None,
+                    worktree: None,
+                },
+                cwd,
+            ));
+        }
+        let o = self.active()?;
+        for p in &self.projects {
+            if let Some(s) = p.sessions.iter().find(|s| s.id == o.id && s.agent == o.agent) {
+                return Some((s.clone(), p.path.clone()));
+            }
+        }
+        Some((
+            Session {
+                id: o.id.clone(),
+                agent: o.agent.clone(),
+                file: PathBuf::new(),
+                cwd: Some(o.cwd.clone()),
+                branch: None,
+                title: o.title.clone(),
+                mtime: 0.,
+                size: 0,
+                provider: o.provider.clone(),
+                worktree: o.worktree.clone(),
+            },
+            o.cwd.clone(),
+        ))
+    }
+
+    pub(super) fn rename_focused_session(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
+        let Some((session, _)) = self.focused_session_info() else { return false };
+        if self.is_session_pending(&session) {
+            return false;
+        }
+        self.start_rename(&session, window, cx);
+        true
+    }
+
+    pub(super) fn fork_focused_session(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
+        let Some((session, project)) = self.focused_session_info() else { return false };
+        if self.is_session_pending(&session) || session.agent == "ssh" {
+            return false;
+        }
+        self.fork_session(&session, &project, window, cx);
+        true
+    }
+
+    pub(super) fn archive_focused_session(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
+        let Some((session, _)) = self.focused_session_info() else { return false };
+        if self.is_session_archived(&session.agent, &session.id) {
+            return false;
+        }
+        self.toggle_archive_session(&session.agent, &session.id, window, cx);
+        true
+    }
+
     pub(super) fn session_menu(&mut self, session: Session, project: PathBuf, at: Point<Pixels>, cx: &mut Context<Self>) {
-        let pending = session.file.as_os_str().is_empty();
+        let pending = self.is_session_pending(&session);
+        let pinned = self.is_session_pinned(&session.agent, &session.id);
+        let archived = self.is_session_archived(&session.agent, &session.id);
         let open_key = self.open.iter().find(|o| o.id == session.id && o.agent == session.agent).map(|o| o.key);
+        let harness_key = (session.agent == crew_core::harness::AGENT).then(|| self.harness_chat_key(&session.id)).flatten();
         let mut items: Vec<MenuEntry> = Vec::new();
-        let (s, p) = (session.clone(), project.clone());
-        items.push(entry("Open", move |app, window, cx| app.open_session(&s, &p, window, cx)));
-        if let Some(w) = session.worktree.as_ref().filter(|w| w.archived_id.is_none() && !pending) {
-            let (cwd, path, name) = (project.clone(), w.path.clone(), w.name.clone());
-            items.push(entry(format!("{} {}…", t("Archive worktree"), w.name), move |app, window, cx| app.archive_worktree(cwd.clone(), path.clone(), name.clone(), window, cx)));
-        }
-        for (label, dir) in [("Open in split right", Dir::Row), ("Open in split down", Dir::Column)] {
-            let (s, p) = (session.clone(), project.clone());
-            items.push(entry(label, move |app, window, cx| app.open_beside(&s, &p, dir, window, cx)));
-        }
-        if let Some(key) = open_key {
-            items.push(entry("Restart", move |app, window, cx| {
-                app.show(key, window, cx);
-                app.restart_active(window, cx);
-            }));
-            items.push(entry("Close", move |app, window, cx| app.close_session(key, window, cx)).danger());
+
+        // DeepSeek Harness primary session menu actions: Pin, Rename, Fork, Archive, Copy Session ID.
+        if !archived {
+            let (agent, id) = (session.agent.clone(), session.id.clone());
+            items.push(
+                entry(if pinned { "Unpin session" } else { "Pin session" }, move |app, _, cx| {
+                    app.toggle_pin_session(&agent, &id, cx);
+                })
+                .icon(if pinned { assets::PIN_OFF } else { assets::PIN }),
+            );
         }
         if !pending {
             let s = session.clone();
-            items.push(entry("Rename", move |app, window, cx| app.start_rename(&s, window, cx)));
+            items.push(
+                entry("Rename", move |app, window, cx| app.start_rename(&s, window, cx))
+                    .icon(assets::SQUARE_PEN)
+                    .hint("Ctrl + Alt + G"),
+            );
+        }
+        if !pending && session.agent != "ssh" {
+            let (s, p) = (session.clone(), project.clone());
+            items.push(
+                entry("Fork session", move |app, window, cx| app.fork_session(&s, &p, window, cx))
+                    .icon(assets::FORK)
+                    .hint("Ctrl + Alt + F"),
+            );
+        }
+        {
+            let (agent, id) = (session.agent.clone(), session.id.clone());
+            let mut item = entry(
+                if archived { "Unarchive session" } else { "Archive session" },
+                move |app, window, cx| app.toggle_archive_session(&agent, &id, window, cx),
+            )
+            .icon(if archived { assets::ARCHIVE_RESTORE } else { assets::ARCHIVE });
+            if !archived {
+                item = item.hint("Ctrl + Shift + A");
+            }
+            items.push(item);
+        }
+        {
+            let id = session.id.clone();
+            items.push(
+                entry("Copy Session ID", move |app, _, cx| {
+                    app.copy_text(id.clone(), cx);
+                    app.toast(t("Session ID copied"), ToastKind::Ok, cx);
+                })
+                .icon(assets::COPY),
+            );
+        }
+
+        // Crew pane & management actions below a separator.
+        let mut first_extra = true;
+        let mut push_extra = |mut item: MenuEntry| {
+            if first_extra {
+                item = item.separated();
+                first_extra = false;
+            }
+            items.push(item);
+        };
+        if let Some(w) = session.worktree.as_ref().filter(|w| w.archived_id.is_none() && !pending) {
+            let (cwd, path, name) = (project.clone(), w.path.clone(), w.name.clone());
+            push_extra(entry(format!("{} {}…", t("Archive worktree"), w.name), move |app, window, cx| {
+                app.archive_worktree(cwd.clone(), path.clone(), name.clone(), window, cx)
+            }));
+        }
+        for (label, icon, dir) in [
+            ("Open in split right", assets::SPLIT_RIGHT, Dir::Row),
+            ("Open in split down", assets::SPLIT_DOWN, Dir::Column),
+        ] {
+            let (s, p) = (session.clone(), project.clone());
+            push_extra(entry(label, move |app, window, cx| app.open_beside(&s, &p, dir, window, cx)).icon(icon));
+        }
+        if let Some(key) = open_key {
+            items.push(
+                entry("Restart", move |app, window, cx| {
+                    app.show(key, window, cx);
+                    app.restart_active(window, cx);
+                })
+                .footer(),
+            );
+            items.push(entry("Close", move |app, window, cx| app.close_session(key, window, cx)).danger().footer());
+        } else if let Some(key) = harness_key {
+            items.push(entry("Close", move |app, _, cx| app.close_harness_chat(key, cx)).danger().footer());
         }
         let owner = format!("session:{}", session.id);
-        let id = session.id.clone();
-        items.push(entry("Copy session ID", move |app, _, cx| app.copy_text(id.clone(), cx)));
         if !pending {
             let s = session;
-            items.push(entry("Delete", move |app, _, cx| app.ask_delete_session(&s, cx)).danger());
+            items.push(entry("Delete", move |app, _, cx| app.ask_delete_session(&s, cx)).danger().footer());
         }
         self.open_menu(at, items, cx);
         self.set_menu_owner(owner);
@@ -143,7 +379,10 @@ impl CrewApp {
             s.title = Some(title.clone());
         }
         if let Some(o) = self.open.iter_mut().find(|o| o.id == r.id) {
-            o.title = Some(title);
+            o.title = Some(title.clone());
+        }
+        if r.agent == crew_core::harness::AGENT {
+            self.set_harness_title(&r.id, &title);
         }
         self.rescan(cx);
     }
@@ -165,6 +404,11 @@ impl CrewApp {
         let running = self.open.iter().find(|o| o.id == id && o.agent == agent).map(|o| o.key);
         if let Some(key) = running {
             self.close_session(key, window, cx);
+        }
+        if agent == crew_core::harness::AGENT {
+            if let Some(key) = self.harness_chat_key(&id) {
+                self.close_harness_chat(key, cx);
+            }
         }
         let (paths, command) = (self.paths.clone(), self.config.str("codexCommand").to_string());
         let work = cx.background_spawn(async move {

@@ -932,11 +932,22 @@ impl CrewApp {
         rows
     }
 
-    pub(super) fn render_hosts(&self, cx: &mut Context<Self>) -> AnyElement {
+    pub(super) fn render_hosts_drawer(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
+        if !self.hosts_open {
+            return None;
+        }
         let c = self.colors;
-        let actions = div()
+        let head = div()
             .flex()
-            .gap(px(2.))
+            .items_center()
+            .flex_none()
+            .gap(px(6.))
+            .h(px(38.))
+            .px(px(12.))
+            .border_b_1()
+            .border_color(c.border)
+            .child(Icon::empty().path(assets::SERVER).size(px(15.)).text_color(c.muted))
+            .child(div().flex_1().text_size(px(13.)).font_weight(gpui::FontWeight::SEMIBOLD).text_color(c.text).child(t("Hosts")))
             .child(self.icon_button("hosts-more", Icon::empty().path(assets::DOTS)).p(px(4.)).on_mouse_down(MouseButton::Left, cx.listener(|app, e: &MouseDownEvent, _, cx| {
                 cx.stop_propagation();
                 let items = vec![
@@ -948,8 +959,10 @@ impl CrewApp {
                 app.open_menu(e.position, items, cx);
             })))
             .child(self.icon_button("hosts-add", IconName::Plus).p(px(4.)).on_click(cx.listener(|app, _, window, cx| app.edit_host(None, window, cx))))
-            .into_any_element();
-        let head = self.section_head("hosts-toggle", "Hosts", "hostsCollapsed", actions, cx);
+            .child(self.icon_button("hosts-close", IconName::Close).p(px(4.)).on_click(cx.listener(|app, _, _, cx| {
+                app.hosts_open = false;
+                cx.notify();
+            })));
         let folded = self.config.list("hostFolded");
         let mut sorted: Vec<&Host> = self.hosts.iter().collect();
         sorted.sort_by(|a, b| (!a.group.is_empty()).cmp(&!b.group.is_empty()).then_with(|| a.group.cmp(&b.group)).then_with(|| a.name.to_lowercase().cmp(&b.name.to_lowercase())));
@@ -969,7 +982,7 @@ impl CrewApp {
                     .flex_col()
                     .gap(px(4.))
                     .px(px(12.))
-                    .pt(px(4.))
+                    .pt(px(10.))
                     .pb(px(8.))
                     .text_size(px(12.5))
                     .text_color(c.muted)
@@ -979,15 +992,20 @@ impl CrewApp {
                     .into_any_element(),
             );
         }
-        let collapsed = self.config.bool("hostsCollapsed");
-        div()
-            .flex()
-            .flex_col()
-            .flex_none()
-            .max_h(relative(0.36))
-            .child(head)
-            .when(!collapsed, |d| d.child(div().id("host-list").flex_1().min_h(px(0.)).overflow_y_scroll().pb(px(6.)).children(rows)))
-            .into_any_element()
+        Some(
+            div()
+                .flex()
+                .flex_col()
+                .flex_none()
+                .w(px(300.))
+                .h_full()
+                .bg(c.side_bg)
+                .border_l_1()
+                .border_color(c.border)
+                .child(head)
+                .child(div().id("host-list").flex_1().min_h(px(0.)).overflow_y_scroll().px(px(6.)).py(px(6.)).children(rows))
+                .into_any_element(),
+        )
     }
 
     // ---------- what Crew asks ----------

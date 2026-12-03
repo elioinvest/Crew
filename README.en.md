@@ -11,7 +11,7 @@ Crew doesn't replace either tool. Every session is the official `claude` or `cod
 ## Install
 
 1. Download `Crew-Rust-<version>-win-x64.zip` from the [Releases](https://github.com/elioinvest/Crew/releases) page.
-2. Unzip it anywhere and keep `crew.exe` and `crew-cli.exe` together.
+2. Use File Explorer to extract the release into a normal application folder, such as `%LOCALAPPDATA%\Programs\Crew`, and keep `crew.exe` and `crew-cli.exe` together. Executables in low-integrity sandbox workspaces inherit that label, and starting Crew there prevents its agents from writing to ordinary user data.
 3. Run `crew.exe`. It isn't code-signed, so Windows SmartScreen may warn about an unknown publisher: click **More info**, then **Run anyway**. Windows may also ask to allow it through the firewall if you use phone access.
 
 ### The agents
@@ -140,6 +140,8 @@ cargo build --release -p crew-app -p crew-cli
 ```
 
 The programs are `crew.exe` and `crew-cli.exe` in `target/release`.
+
+After building, run `./scripts/Release-Windows.ps1 -Install` from `rust` in your regular Windows PowerShell session. The script writes a ZIP to `release\v<version>`, installs the app under `%LOCALAPPDATA%\Programs\Crew\<version>`, and updates the desktop and release shortcuts. To install an existing ZIP, use `-ExistingArchive <path-to-zip> -Install`.
 
 ## License
 

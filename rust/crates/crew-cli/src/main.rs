@@ -40,23 +40,46 @@ or send for interactive programs.
 Exit status: the remote command's, or 255 when Crew couldn't run it (the reason is printed
 on stderr, starting with "crew-ssh:")."#;
 
-const CREW_HELP: &str = r#"crew: hand tasks to the agents the user saved in Crew.
+const CREW_HELP: &str = r#"crew: sub-agents. Hand self-contained parts of a task to sub-agents, which run in this folder.
 
-Usage:
-  crew agents [--json]                 list the agents (name, Claude or Codex, what each may do)
-  crew ask <agent> "<task>"            run an agent on a task and wait for its answer
-  crew ask <agent> "<task>" --bg       start it and print its run id at once (to run several together)
-  crew wait <id> [<id>...]             wait for runs and print their answers
-  crew result <id>                     print a run's answer, or that it's still running
+Sub-agents:
+  crew subagent [options] "<task>"     start a sub-agent and return at once with its name
+      --name <name>                    its name: 1-32 lower-case letters, digits or hyphens
+                                       (default agent-1, agent-2, ...)
+      --description <words>            3-5 words on what it does, for the user
+      --cli claude|codex|agy           the CLI it runs on (default: the one you run on)
+      --agent <saved agent>            start one of the user's saved agents (crew agents)
+      --model <model> [--effort <e>]   a model the user allows (crew models)
+      --access read|edit|full          what it may do (default edit: change files in this folder)
+      --fork                           start from this conversation so far (Claude only)
+      --wait                           wait for its answer instead of returning at once
+  crew list                            your sub-agents: name, status, CLI, time, task
+  crew send <name> "<message>"         a follow-up to a finished sub-agent, in its own conversation
+  crew wait <name> [<name>...]         wait for sub-agents and print their answers
+  crew result <name>                   print a sub-agent's answer, or that it's still running
+  crew stop <name>                     stop a sub-agent
+  crew models                          the models you may choose with --model
+
+Saved agents:
+  crew agents [--json]                 list the agents the user saved (name, CLI, what each may do)
+  crew ask <agent> "<task>" [--bg]     run one and wait for its answer (--bg: print its run id at once)
   crew runs                            list this session's runs
-  crew stop <id>                       stop a run
 
-Agents work in this folder (the current directory) and can't see this conversation: give each
-a complete task, with the files and context it needs. The task can also come on stdin
-(crew ask <agent> - < task.md).
+Agent Team (shared task board & peer messages):
+  crew team list [--status pending|in_progress|completed] [--owner <name>] [--unowned] [--ready]
+  crew team get <task-id>              read latest revision, blockers and write-scope warnings
+  crew team create --subject "<title>" [--description "<details>"] [--blocked-by id1,id2] [--write-scopes path1,path2]
+  crew team update <task-id> --revision <rev> --action <claim|release|edit|set_dependencies|complete|reopen|reassign|delete> [...]
+  crew team msg <to|all> "<message>"   send a message to a teammate or all members
+  crew team inbox                      read recent team messages
+  crew team policy                     print the Agent Team collaboration policy
 
-One after another: crew ask Reviewer "..."   (waits)
-At once:           crew ask Tester "..." --bg; crew ask Reviewer "..." --bg; crew wait r1 r2
+A sub-agent starts fresh (unless --fork) and can't see this conversation: give it the complete
+task, with the files and context it needs. The task can also come on stdin (crew subagent - < task.md).
+Start independent sub-agents together and keep working while they run. In a Crew session, a
+sub-agent's result is delivered to you as a new message when it finishes: when only waiting
+remains, end your turn instead of sleeping or polling. Elsewhere (inside a sub-agent), use
+crew wait <names>.
 
 Waiting stops after 9 minutes (exit status 3) while the run goes on: call crew wait again.
 Give these commands a long timeout. Exit status: 0 done, 1 failed or stopped, 3 still running,
@@ -98,6 +121,7 @@ fn request(tool: &str, mut msg: Value, on_result: impl FnOnce(&Value)) -> ! {
     msg["session"] = json!(std::env::var("CREW_SESSION_ID").unwrap_or_default());
     if tool == "crew" {
         msg["depth"] = json!(std::env::var("CREW_DEPTH").ok().and_then(|d| d.parse::<i64>().ok()).unwrap_or(0));
+        msg["parent_cli"] = json!(std::env::var("CREW_AGENT").unwrap_or_default());
     } else {
         msg["agent"] = json!(std::env::var("CREW_AGENT").unwrap_or_default());
     }
@@ -286,6 +310,20 @@ fn take_flag(args: &mut Vec<String>, name: &str) -> bool {
     }
 }
 
+/// Removes `--flag value` (or `--flag=value`) from the arguments and returns the value.
+fn take_value(args: &mut Vec<String>, flag: &str) -> Option<String> {
+    if let Some(i) = args.iter().position(|a| a.starts_with(&format!("{flag}="))) {
+        let a = args.remove(i);
+        return Some(a[flag.len() + 1..].to_string());
+    }
+    let i = args.iter().position(|a| a == flag)?;
+    if i + 1 >= args.len() {
+        die("crew", &format!("{flag} needs a value"));
+    }
+    args.remove(i);
+    Some(args.remove(i))
+}
+
 fn crew(mut args: Vec<String>) -> ! {
     const T: &str = "crew";
     let cmd = if args.is_empty() { String::new() } else { args.remove(0) };
@@ -351,6 +389,146 @@ fn crew(mut args: Vec<String>) -> ! {
             request(T, json!({"op": "stop", "id": args[0]}), |_| {})
         }
         "runs" => request(T, json!({"op": "runs"}), |_| {}),
+        "list" => request(T, json!({"op": "subagent_list"}), |_| {}),
+        "models" => request(T, json!({"op": "subagent_models"}), |_| {}),
+        "team" => {
+            let sub = if args.is_empty() { "list".to_string() } else { args.remove(0) };
+            let csv = |v: Option<String>| -> Vec<String> {
+                v.map(|s| s.split(',').map(|x| x.trim().to_string()).filter(|x| !x.is_empty()).collect())
+                    .unwrap_or_default()
+            };
+            match sub.as_str() {
+                "policy" | "inbox" => request(T, json!({"op": "team", "sub": sub}), |_| {}),
+                "list" | "tasks" => {
+                    let status = take_value(&mut args, "--status").unwrap_or_default();
+                    let owner = take_value(&mut args, "--owner");
+                    let unowned = if take_flag(&mut args, "--unowned") { Some(true) } else { None };
+                    let ready = if take_flag(&mut args, "--ready") { Some(true) } else { None };
+                    let mut msg = json!({"op": "team", "sub": "list", "status": status});
+                    if let Some(o) = owner {
+                        msg["owner"] = json!(o);
+                    }
+                    if let Some(u) = unowned {
+                        msg["unowned"] = json!(u);
+                    }
+                    if let Some(r) = ready {
+                        msg["ready"] = json!(r);
+                    }
+                    request(T, msg, |_| {})
+                }
+                "get" => {
+                    if args.is_empty() {
+                        die(T, "usage: crew team get <task-id>");
+                    }
+                    request(T, json!({"op": "team", "sub": "get", "id": args[0]}), |_| {})
+                }
+                "create" | "add" => {
+                    let subject = take_value(&mut args, "--subject");
+                    let description = take_value(&mut args, "--description").unwrap_or_default();
+                    let blocked_by = csv(take_value(&mut args, "--blocked-by"));
+                    let write_scopes = csv(take_value(&mut args, "--write-scopes"));
+                    let subject = subject.unwrap_or_else(|| args.join(" "));
+                    request(
+                        T,
+                        json!({
+                            "op": "team",
+                            "sub": "create",
+                            "subject": subject,
+                            "description": description,
+                            "blockedBy": blocked_by,
+                            "writeScopes": write_scopes
+                        }),
+                        |_| {},
+                    )
+                }
+                "update" => {
+                    let action = take_value(&mut args, "--action");
+                    let revision = take_value(&mut args, "--revision").and_then(|s| s.parse::<u64>().ok());
+                    let subject = take_value(&mut args, "--subject");
+                    let description = take_value(&mut args, "--description");
+                    let blocked_by = take_value(&mut args, "--blocked-by").map(|s| csv(Some(s)));
+                    let write_scopes = take_value(&mut args, "--write-scopes").map(|s| csv(Some(s)));
+                    let owner = take_value(&mut args, "--owner");
+                    if args.is_empty() {
+                        die(T, "usage: crew team update <task-id> --revision <rev> --action <claim|release|edit|set_dependencies|complete|reopen|reassign|delete> [...]");
+                    }
+                    let id = args.remove(0);
+                    let action = action.unwrap_or_else(|| if args.is_empty() { String::new() } else { args.remove(0) });
+                    let mut msg = json!({"op": "team", "sub": "update", "id": id, "action": action});
+                    if let Some(rev) = revision {
+                        msg["expectedRevision"] = json!(rev);
+                    }
+                    if let Some(s) = subject {
+                        msg["subject"] = json!(s);
+                    }
+                    if let Some(d) = description {
+                        msg["description"] = json!(d);
+                    }
+                    if let Some(b) = blocked_by {
+                        msg["blockedBy"] = json!(b);
+                    }
+                    if let Some(w) = write_scopes {
+                        msg["writeScopes"] = json!(w);
+                    }
+                    if let Some(o) = owner {
+                        msg["owner"] = json!(o);
+                    }
+                    request(T, msg, |_| {})
+                }
+                "msg" => {
+                    let to = take_value(&mut args, "--to");
+                    let to = match to {
+                        Some(t) => t,
+                        None => {
+                            if args.len() < 2 {
+                                die(T, "usage: crew team msg <to|all> \"<message>\"");
+                            }
+                            args.remove(0)
+                        }
+                    };
+                    let body = args.join(" ");
+                    let from = std::env::var("CREW_RUN_ID").unwrap_or_else(|_| "lead".into());
+                    request(T, json!({"op": "team", "sub": "msg", "from": from, "to": to, "body": body}), |_| {})
+                }
+                other => die(T, &format!("unknown team subcommand: {other}. Usage: crew team <list|get|create|update|msg|inbox|policy>")),
+            }
+        }
+        "subagent" => {
+            let mut opts = serde_json::Map::new();
+            for (flag, key) in [("--name", "name"), ("--description", "description"), ("--cli", "cli"), ("--agent", "preset"), ("--model", "model"), ("--effort", "effort"), ("--access", "access")] {
+                if let Some(v) = take_value(&mut args, flag) {
+                    opts.insert(key.into(), json!(v));
+                }
+            }
+            let fork = take_flag(&mut args, "--fork");
+            let wait = take_flag(&mut args, "--wait");
+            let mut task = args.join(" ");
+            if task == "-" || (task.is_empty() && !std::io::stdin().is_terminal()) {
+                task.clear();
+                let _ = std::io::stdin().read_to_string(&mut task);
+            }
+            if task.trim().is_empty() {
+                die(T, "no task given. Usage: crew subagent [options] \"<task>\" (crew --help)");
+            }
+            let cwd = std::env::current_dir().map(|d| d.to_string_lossy().to_string()).unwrap_or_default();
+            let mut msg = json!({"op": "subagent", "task": task, "cwd": cwd, "fork": fork, "wait": wait});
+            for (k, v) in opts {
+                msg[k] = v;
+            }
+            request(T, msg, |_| {})
+        }
+        "send" => {
+            if args.len() < 2 {
+                die(T, "usage: crew send <name> \"<message>\"");
+            }
+            let name = args.remove(0);
+            let mut message = args.join(" ");
+            if message == "-" {
+                message.clear();
+                let _ = std::io::stdin().read_to_string(&mut message);
+            }
+            request(T, json!({"op": "subagent_send", "name": name, "message": message}), |_| {})
+        }
         other => die(T, &format!("unknown command \"{other}\". Run crew --help.")),
     }
 }

@@ -223,7 +223,7 @@ impl CrewApp {
 
     fn provider_color(&self, id: &str) -> Hsla {
         match id {
-            "claude" => self.colors.accent,
+            "claude" => self.colors.claude,
             "codex" => self.colors.text,
             "agy" => hsla(217. / 360., 0.9, 0.6, 1.),
             other => {

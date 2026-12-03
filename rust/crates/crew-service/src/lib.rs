@@ -44,12 +44,24 @@ pub enum Answer {
 }
 
 #[derive(Clone, Debug)]
+pub struct TeamMessageDelivery {
+    pub root_id: String,
+    pub from: String,
+    pub to: String,
+    pub target_run_ids: Vec<String>,
+    pub deliver_to_lead: bool,
+    pub body: String,
+}
+
+#[derive(Clone, Debug)]
 pub enum Event {
     HostsChanged,
     Prompt(Prompt),
     PromptCancelled(u64),
     Activity(String),
     Run(PublicRun),
+    SpawnPtyRun(runs::PtyRunRequest),
+    TeamMessage(TeamMessageDelivery),
     RemoteChanged,
     RemoteOpen(remote::RemoteOpen),
     RemoteAsk(remote::RemoteAsk),
@@ -88,6 +100,12 @@ impl Service {
         }));
         install::install_cli(&service.0.paths, &service.0.bridge);
         install::refresh_skill(&service.0.paths);
+        let team_enabled = crew_core::config::Config::load(&service.0.paths)
+            .raw()
+            .get("agentTeamEnabled")
+            .and_then(serde_json::Value::as_bool)
+            .unwrap_or(true);
+        install::sync_team_skill(&service.0.paths, team_enabled);
         install::write_codex_rules(&service.0.paths, false);
         bridge::start(&service);
         ssh::start_idle_sweep(&service);

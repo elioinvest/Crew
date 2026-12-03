@@ -478,7 +478,7 @@ fn agents_run_through_the_crew_command() {
     assert_eq!((run.status.as_str(), run.session_id.as_deref(), run.caller.as_str()), ("done", Some("sess-1"), "session-1"));
 
     let deep = w.cli_env("crew", &["ask", "Reviewer", "x"], &[("CREW_DEPTH", "2")]);
-    assert!(err(&deep).contains("nested too deep"));
+    assert!(err(&deep).contains("Delegation depth: current 2, maximum 1"), "{}", err(&deep));
 
     set_command(&bad);
     let failed = w.cli("crew", &["ask", "Reviewer", "x"]);
@@ -543,4 +543,77 @@ fn antigravity_agents_take_the_task_on_stdin_and_answer_in_its_events() {
     let failed = w.cli("crew", &["ask", "Planner", "x"]);
     assert_eq!(failed.status.code(), Some(1));
     assert!(out(&failed).contains("weekly limit reached"), "{}", out(&failed));
+}
+
+#[test]
+fn sub_agents_start_at_once_are_named_limited_and_take_follow_ups() {
+    let w = World::new();
+    // Stands in for Claude Code in print mode: keeps how it was called, answers with a session id.
+    let fake = w.dir.join("fake-claude.cmd");
+    std::fs::write(&fake, "@echo off\r\necho %* >> \"%~dp0claude-args.txt\"\r\nmore >nul\r\necho {\"type\":\"system\",\"session_id\":\"child-sess\"}\r\necho {\"type\":\"result\",\"subtype\":\"success\",\"session_id\":\"child-sess\",\"result\":\"child answer\"}\r\n").unwrap();
+    let slow = w.dir.join("slow-claude.cmd");
+    std::fs::write(&slow, "@echo off\r\nping -n 30 127.0.0.1 >nul\r\n").unwrap();
+    let config = |command: &PathBuf, extra: serde_json::Value| {
+        let mut c = serde_json::json!({"claudeCommand": command.to_string_lossy(), "subagentModels": ["claude/claude-opus-5-5"]});
+        for (k, v) in extra.as_object().unwrap() {
+            c[k] = v.clone();
+        }
+        std::fs::write(w.dir.join("config.json"), c.to_string()).unwrap();
+    };
+    config(&fake, serde_json::json!({}));
+
+    // It returns at once with a name; the first free agent-N when none is given.
+    let started = w.cli("crew", &["subagent", "--description", "check the build", "look at the build"]);
+    assert_eq!(started.status.code(), Some(0), "{}", err(&started));
+    assert!(out(&started).starts_with("started subagent agent-1"), "{}", out(&started));
+    let named = w.cli("crew", &["subagent", "--name", "reviewer", "review it"]);
+    assert!(out(&named).starts_with("started subagent reviewer"), "{}", out(&named));
+    let again = w.cli("crew", &["subagent", "--name", "reviewer", "x"]);
+    assert!(err(&again).contains("already have a sub-agent named reviewer"), "{}", err(&again));
+    let bad = w.cli("crew", &["subagent", "--name", "Lead", "x"]);
+    assert!(err(&bad).contains("lower-case"), "{}", err(&bad));
+
+    // Waiting for sub-agents that finished before anyone waited returns at once.
+    let t0 = std::time::Instant::now();
+    let done = w.cli("crew", &["wait", "agent-1", "reviewer"]);
+    assert!(t0.elapsed() < std::time::Duration::from_secs(20), "waited {:?}", t0.elapsed());
+    assert_eq!(done.status.code(), Some(0), "{}", out(&done));
+    assert!(out(&done).contains("child answer"), "{}", out(&done));
+    let run = w.service.list_runs().into_iter().find(|r| r.name == "agent-1").unwrap();
+    assert_eq!((run.agent.as_str(), run.caller.as_str(), run.notify), ("check the build", "session-1", true), "a session's sub-agents report back to it");
+    let listed = w.cli("crew", &["list"]);
+    assert!(out(&listed).contains("agent-1\tdone\tclaude") && out(&listed).contains("reviewer\tdone"), "{}", out(&listed));
+
+    // Models: only the allowed ones, and an effort only with a model.
+    let not_allowed = w.cli("crew", &["subagent", "--model", "claude-haiku-5-5", "x"]);
+    assert!(err(&not_allowed).contains("not one of the models allowed"), "{}", err(&not_allowed));
+    let effort_only = w.cli("crew", &["subagent", "--effort", "high", "x"]);
+    assert!(err(&effort_only).contains("--effort needs --model"), "{}", err(&effort_only));
+    assert!(out(&w.cli("crew", &["models"])).contains("--cli claude --model claude-opus-5-5"));
+    let chosen = w.cli("crew", &["subagent", "--name", "opus", "--model", "claude-opus-5-5", "--wait", "x"]);
+    assert_eq!(chosen.status.code(), Some(0), "{}", err(&chosen));
+
+    // A fork starts from the caller's Claude conversation; a follow-up continues the child's own.
+    // A session on another CLI can't be forked into a Claude child.
+    let no_fork = w.cli_env("crew", &["subagent", "--fork", "x"], &[("CREW_AGENT", "codex")]);
+    assert!(err(&no_fork).contains("--fork works from a Claude session"), "{}", err(&no_fork));
+    let fork = w.cli_env("crew", &["subagent", "--name", "forked", "--fork", "--wait", "x"], &[("CREW_AGENT", "claude")]);
+    assert_eq!(fork.status.code(), Some(0), "{}", err(&fork));
+    let sent = w.cli("crew", &["send", "reviewer", "and the tests?"]);
+    assert!(out(&sent).starts_with("sent to reviewer"), "{}", err(&sent));
+    w.cli("crew", &["wait", "reviewer"]);
+    let args = std::fs::read_to_string(w.dir.join("claude-args.txt")).unwrap();
+    assert!(args.contains("--model claude-opus-5-5"), "{args}");
+    assert!(args.contains("--resume session-1 --fork-session"), "{args}");
+    assert!(args.contains("--resume child-sess"), "{args}");
+
+    // At the parallel limit a new one is refused; past the depth limit too.
+    config(&slow, serde_json::json!({"subagentMaxParallel": 1}));
+    let first = w.cli("crew", &["subagent", "--name", "slow", "x"]);
+    assert_eq!(first.status.code(), Some(0), "{}", err(&first));
+    let second = w.cli("crew", &["subagent", "x"]);
+    assert!(err(&second).contains("already running (the limit is 1)"), "{}", err(&second));
+    w.cli("crew", &["stop", "slow"]);
+    let deep = w.cli_env("crew", &["subagent", "x"], &[("CREW_DEPTH", "1")]);
+    assert!(err(&deep).contains("Delegation depth: current 1, maximum 1"), "{}", err(&deep));
 }

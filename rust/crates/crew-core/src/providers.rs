@@ -43,6 +43,11 @@ impl Provider {
         self.sealed_key.is_some()
     }
 
+    /// The key as stored (sealed); unseal it only to hand it to what runs the session.
+    pub fn sealed(&self) -> Option<&str> {
+        self.sealed_key.as_deref()
+    }
+
     fn model_or_default<'a>(&'a self, model: Option<&'a str>) -> &'a str {
         model.filter(|m| !m.is_empty()).unwrap_or(if self.default_model.is_empty() { self.models.first().map_or("", |m| m.id.as_str()) } else { &self.default_model })
     }
@@ -136,7 +141,7 @@ fn trim_url(u: &str) -> &str {
     u.trim().trim_end_matches('/')
 }
 
-fn anthropic_base(u: &str) -> &str {
+pub(crate) fn anthropic_base(u: &str) -> &str {
     let t = trim_url(u);
     t.strip_suffix("/v1").unwrap_or(t)
 }
@@ -415,7 +420,7 @@ pub fn save(paths: &Paths, input: &ProviderInput) -> Result<Provider, String> {
     if !ID_RE.is_match(id) {
         return Err("The provider ID starts with a lowercase letter and uses only a-z, 0-9 and -.".into());
     }
-    if !matches!(input.protocol.as_str(), "anthropic" | "responses") {
+    if !matches!(input.protocol.as_str(), "chat" | "responses" | "anthropic" | "gemini") {
         return Err("Choose an API protocol.".into());
     }
     let base_url = input.base_url.trim();
@@ -487,7 +492,9 @@ pub fn save(paths: &Paths, input: &ProviderInput) -> Result<Provider, String> {
     let saved = parse(p).ok_or("Couldn't read the provider back.")?;
     write_raw(paths, &list)?;
     write_bindings(paths, &bindings);
-    let _ = write_home(paths, &saved); // written again at the next session otherwise
+    if matches!(saved.protocol.as_str(), "anthropic" | "responses") {
+        let _ = write_home(paths, &saved); // written again at the next session otherwise
+    }
     Ok(saved)
 }
 
@@ -498,9 +505,35 @@ pub fn delete(paths: &Paths, id: &str) -> Result<(), String> {
     write_raw(paths, &list)
 }
 
-/// The models a provider lists: GET <root>/models, as OpenAI and Anthropic both serve it. Blocks.
+/// Asks a saved provider's API for its models now and keeps them as its model list: names it already
+/// had stay, and its default stays when the API still lists it (else the first). Blocks.
+pub fn refresh_models(paths: &Paths, id: &str) -> Result<Vec<String>, String> {
+    let ids = fetch_models(paths, id, "", "", "")?;
+    if ids.is_empty() {
+        return Err("The API listed no models.".into());
+    }
+    let mut list = read_raw(paths);
+    let Some(p) = list.iter_mut().find(|p| p.get("id").and_then(Value::as_str) == Some(id)) else { return Err("No such provider.".into()) };
+    let names: HashMap<String, String> = p
+        .get("models")
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .filter_map(|m| Some((m.get("id")?.as_str()?.to_string(), m.get("name").and_then(Value::as_str).unwrap_or("").to_string())))
+        .collect();
+    let models: Vec<Value> = ids.iter().map(|m| json!({ "id": m, "name": names.get(m).filter(|n| !n.is_empty()).cloned().unwrap_or_else(|| m.clone()) })).collect();
+    p["models"] = Value::Array(models);
+    let default = p.get("defaultModel").and_then(Value::as_str).unwrap_or("").to_string();
+    if !ids.contains(&default) {
+        p["defaultModel"] = json!(ids[0]);
+    }
+    write_raw(paths, &list)?;
+    Ok(ids)
+}
+
+/// The models a provider lists: GET <root>/models (OpenAI, Anthropic, Gemini). Blocks.
 pub fn fetch_models(paths: &Paths, saved_id: &str, base_url: &str, protocol: &str, key: &str) -> Result<Vec<String>, String> {
-    static VERSIONED: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"/v\d+$").unwrap());
+    static VERSIONED: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"/v\d+(?:beta|alpha)?$").unwrap());
     let saved = list(paths).into_iter().find(|p| p.id == saved_id);
     let url = if base_url.trim().is_empty() { saved.as_ref().map_or("", |p| p.base_url.as_str()) } else { base_url };
     if url.trim().is_empty() {
@@ -513,11 +546,20 @@ pub fn fetch_models(paths: &Paths, saved_id: &str, base_url: &str, protocol: &st
         key.trim().to_string()
     };
     let root = trim_url(url);
-    let target = if VERSIONED.is_match(root) { format!("{root}/models") } else { format!("{root}/v1/models") };
+    let target = if VERSIONED.is_match(root) {
+        format!("{root}/models")
+    } else if protocol == "gemini" {
+        format!("{root}/v1beta/models")
+    } else {
+        format!("{root}/v1/models")
+    };
     let agent = ureq::Agent::config_builder().timeout_global(Some(std::time::Duration::from_secs(15))).build().new_agent();
     let mut request = agent.get(&target).header("accept", "application/json");
     if !token.is_empty() {
         request = request.header("authorization", &format!("Bearer {token}")).header("x-api-key", &token);
+        if protocol == "gemini" {
+            request = request.header("x-goog-api-key", &token);
+        }
     }
     if protocol == "anthropic" {
         request = request.header("anthropic-version", "2023-06-01");
@@ -534,7 +576,7 @@ pub fn fetch_models(paths: &Paths, saved_id: &str, base_url: &str, protocol: &st
         .into_iter()
         .flatten()
         .filter_map(|m| m.as_str().or_else(|| m.get("id").and_then(Value::as_str)).or_else(|| m.get("name").and_then(Value::as_str)))
-        .map(str::to_string)
+        .map(|s| if protocol == "gemini" { s.strip_prefix("models/").unwrap_or(s) } else { s }.to_string())
         .collect();
     names.sort();
     names.dedup();

@@ -11,7 +11,7 @@ Crew 不替代这两个工具。每个会话运行的都是官方的 `claude` �
 ## 安装
 
 1. 从 [Releases](https://github.com/elioinvest/Crew/releases) 页面下载 `Crew-Rust-<版本>-win-x64.zip`。
-2. 解压到任意位置，并让 `crew.exe` 和 `crew-cli.exe` 保持在同一文件夹。
+2. 用文件资源管理器将发布包解压到普通应用目录，例如 `%LOCALAPPDATA%\Programs\Crew`，并让 `crew.exe` 和 `crew-cli.exe` 保持在同一文件夹。低完整性沙箱工作区里的可执行文件会继承该标记，从那里启动 Crew 会使智能体无法写入普通的用户数据。
 3. 运行 `crew.exe`。程序没有代码签名，Windows SmartScreen 可能提示“未知发布者”：点击“更多信息”，再点“仍要运行”。如果使用手机访问，Windows 可能还会询问是否允许通过防火墙。
 
 ### 智能体
@@ -142,6 +142,8 @@ cargo build --release -p crew-app -p crew-cli
 ```
 
 生成的程序是 `target/release` 中的 `crew.exe` 和 `crew-cli.exe`。
+
+在普通 Windows 用户的 PowerShell 中，构建后从 `rust` 目录运行 `./scripts/Release-Windows.ps1 -Install`。这会将 ZIP 写入 `release\v<版本>`，将可运行版本安装到 `%LOCALAPPDATA%\Programs\Crew\<版本>`，并更新桌面和发布目录中的快捷方式。已有 ZIP 可以用 `-ExistingArchive <ZIP 路径> -Install` 安装。
 
 ## 许可证
 

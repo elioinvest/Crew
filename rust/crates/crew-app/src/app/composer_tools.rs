@@ -263,7 +263,7 @@ impl CrewApp {
     }
 
     /// Codex's models by name ("GPT-5.6-Sol", not "gpt-5.6-sol") need its list: fetched on demand.
-    fn fetch_codex_models(&mut self, then: Option<(Chip, Point<Pixels>)>, cx: &mut Context<Self>) {
+    pub(super) fn fetch_codex_models(&mut self, then: Option<(Chip, Point<Pixels>)>, cx: &mut Context<Self>) {
         if self.codex_list_loading {
             return;
         }
@@ -465,7 +465,7 @@ impl CrewApp {
     }
 
     /// Sends a command through the session's queue.
-    fn queued(&self, key: u64, cx: &mut Context<Self>, command: String, paste_once: bool) {
+    pub(super) fn queued(&self, key: u64, cx: &mut Context<Self>, command: String, paste_once: bool) {
         let Some(o) = self.by_key(key) else { return };
         let (term, queue) = (o.view.read(cx).term.clone(), o.chips.queue.clone());
         cx.spawn(async move |_, cx| {
@@ -1099,6 +1099,13 @@ pub(super) struct SuggestItem {
     rel: String,
 }
 
+impl SuggestItem {
+    /// An earlier session, offered after @ so the message can point the agent at its transcript.
+    pub(super) fn session(cli: String, title: String, description: String, token: String) -> Self {
+        Self { icon: SuggestIcon::Runner(cli), label: format!("@{title}"), description, badge: "", insert: format!("{token} "), name: title, rel: String::new() }
+    }
+}
+
 pub(super) struct Suggest {
     kind: TriggerKind,
     start: usize,
@@ -1256,7 +1263,8 @@ impl CrewApp {
                         rel: String::new(),
                     })
                     .collect();
-                let agents = ranked(agents, &query, 8);
+                let mut agents = ranked(agents, &query, 8);
+                agents.extend(self.session_suggestions(&query, &cwd));
                 let raw_query = trigger.query.clone();
                 let seq = FILE_SEARCH.fetch_add(1, Ordering::SeqCst) + 1;
                 let work = cx.background_spawn(async move { file_rows(&cwd, &raw_query) });

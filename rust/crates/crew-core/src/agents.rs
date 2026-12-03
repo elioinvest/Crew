@@ -28,6 +28,17 @@ pub fn statusline_settings(paths: &Paths) -> PathBuf {
 
 /// `pre`: arguments a custom provider adds, right after the command.
 pub fn agent_argv_on(config: &Config, paths: &Paths, agent: &str, id: &str, resume: bool, prompt: Option<&str>, pre: &[String]) -> Vec<String> {
+    agent_argv_mode(config, paths, agent, id, resume, false, prompt, pre)
+}
+
+/// Builds the CLI arguments to fork an existing Claude (`--resume <id> --fork-session`) or
+/// Codex (`codex fork <id>`) session.
+pub fn agent_argv_fork(config: &Config, paths: &Paths, agent: &str, id: &str, pre: &[String]) -> Vec<String> {
+    agent_argv_mode(config, paths, agent, id, true, true, None, pre)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn agent_argv_mode(config: &Config, paths: &Paths, agent: &str, id: &str, resume: bool, fork: bool, prompt: Option<&str>, pre: &[String]) -> Vec<String> {
     // One line for cmd.exe.
     static LINE_BREAK: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"\s*\r?\n\s*").unwrap());
     let first: Vec<String> = match prompt {
@@ -76,7 +87,11 @@ pub fn agent_argv_on(config: &Config, paths: &Paths, agent: &str, id: &str, resu
         let extra = split_args(config.str("codexArgs"));
         let mut v = vec![command("codexCommand", "codex")];
         v.extend_from_slice(pre);
-        if resume {
+        if fork {
+            v.push("fork".into());
+            v.extend(extra);
+            v.push(id.into());
+        } else if resume {
             v.push("resume".into());
             v.extend(extra);
             v.push(id.into());
@@ -97,7 +112,11 @@ pub fn agent_argv_on(config: &Config, paths: &Paths, agent: &str, id: &str, resu
         }
     }
     v.extend(split_args(config.str("extraArgs")));
-    if resume {
+    if fork {
+        v.push("--resume".into());
+        v.push(id.into());
+        v.push("--fork-session".into());
+    } else if resume {
         v.push("--resume".into());
         v.push(id.into());
     } else {
@@ -126,12 +145,19 @@ pub fn shell_command(argv: &[String]) -> Launch {
     }
 }
 
+/// The last `n` rows that have something on them: a screen that isn't full yet has blank rows
+/// below what's drawn.
+fn last_rows(screen: &[String], n: usize) -> &[String] {
+    let end = screen.iter().rposition(|l| !l.trim().is_empty()).map_or(0, |i| i + 1);
+    &screen[end.saturating_sub(n)..end]
+}
+
 /// While working, Claude and Codex keep a status line above the prompt: Claude "✻ Cogitating… (12s ·
 /// esc to interrupt)", Codex "• Working (5s • esc to interrupt)". It's gone once the turn ends.
 pub fn is_busy(screen: &[String]) -> bool {
     static STATUS: LazyLock<Regex> =
         LazyLock::new(|| Regex::new(r"(?m)^\s*[^\sA-Za-z0-9_]\s+[A-Za-z0-9_][A-Za-z0-9_-]*…\s*\(\d").unwrap());
-    let text = screen[screen.len().saturating_sub(14)..].join("
+    let text = last_rows(screen, 14).join("
 ");
     text.to_lowercase().contains("esc to interrupt") || STATUS.is_match(&text)
 }
@@ -177,6 +203,52 @@ pub fn is_agy_busy(screen: &[String]) -> bool {
     false
 }
 
+/// The agent's own "working" line, without its leading glyph and the interrupt hint, for the chat
+/// view's progress row: "Cogitating… (12s · ↓ 1.2k tokens)", "Working (5s)".
+pub fn status_line(screen: &[String]) -> Option<String> {
+    static STATUS: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"^\s*[^\sA-Za-z0-9_]\s+[A-Za-z0-9_][A-Za-z0-9_ -]*…").unwrap());
+    static HINT: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"(?i)\s*[·•]?\s*esc to interrupt").unwrap());
+    let line = last_rows(screen, 14).iter().rev().find(|l| STATUS.is_match(l) || l.to_lowercase().contains("esc to interrupt"))?;
+    let text = HINT.replace_all(line.trim(), "").trim_start_matches(|c: char| !c.is_alphanumeric()).trim().to_string();
+    let text = text.replace("()", "").replace("( )", "").trim().to_string();
+    (!text.is_empty()).then_some(text)
+}
+
+/// Whether the agent is waiting on an answer only its own screen can take: a permission question, a
+/// numbered choice, a picker or a trust prompt. The chat view shows the terminal while it is.
+pub fn wants_answer(screen: &[String]) -> bool {
+    wants_answer_for("", screen)
+}
+
+/// Agent-aware version of [`wants_answer`]: Antigravity prints "esc to cancel" in its normal
+/// working status line, so that phrase alone must not flip Antigravity out of the chat view.
+pub fn wants_answer_for(agent: &str, screen: &[String]) -> bool {
+    static CHOICE: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"^\s*[❯›>]\s*\d+[.)]\s+\S").unwrap());
+    let tail = last_rows(screen, 30);
+    if tail.iter().any(|l| CHOICE.is_match(l)) {
+        return true;
+    }
+    let text = tail.join("\n").to_lowercase();
+    let common = [
+        "enter to confirm",
+        "↑/↓",
+        "↑↓ to",
+        "↑↓ navigate",
+        "requesting permission for:",
+        "do you want to proceed",
+        "do you trust",
+        "trust this folder",
+        "press enter to continue",
+        "esc to exit",
+        "esc go back",
+        "esc close",
+    ];
+    if common.iter().any(|p| text.contains(p)) {
+        return true;
+    }
+    agent != "agy" && text.contains("esc to cancel")
+}
+
 /// Where a session starts: its folder if that's still there, else the home folder.
 pub fn work_dir(cwd: Option<&Path>, paths: &Paths) -> std::path::PathBuf {
     match cwd {
@@ -202,6 +274,7 @@ mod tests {
         let (c, p) = cfg(serde_json::json!({"extraArgs":"--model opus"}));
         assert_eq!(agent_argv(&c, &p, "claude", "id1", false, Some("do\n  it")), ["claude", "--model", "opus", "--session-id", "id1", "do it"]);
         assert_eq!(agent_argv(&c, &p, "claude", "id1", true, Some("ignored")), ["claude", "--model", "opus", "--resume", "id1"]);
+        assert_eq!(agent_argv_fork(&c, &p, "claude", "id1", &[]), ["claude", "--model", "opus", "--resume", "id1", "--fork-session"]);
     }
 
     #[test]
@@ -209,6 +282,7 @@ mod tests {
         let (c, p) = cfg(serde_json::json!({"codexArgs":"-m gpt-5.5"}));
         assert_eq!(agent_argv(&c, &p, "codex", "id2", false, None), ["codex", "-m", "gpt-5.5"]);
         assert_eq!(agent_argv(&c, &p, "codex", "id2", true, None), ["codex", "resume", "-m", "gpt-5.5", "id2"]);
+        assert_eq!(agent_argv_fork(&c, &p, "codex", "id2", &[]), ["codex", "fork", "-m", "gpt-5.5", "id2"]);
     }
 
     #[test]
@@ -253,7 +327,8 @@ mod tests {
         assert!(!is_busy(&at_bottom("> ready for your prompt")));
         let mut high = vec![String::new(); 30];
         high[2] = "esc to interrupt".into();
-        assert!(!is_busy(&high), "old text higher up doesn't count");
+        high[24] = "> ready for your prompt".into();
+        assert!(!is_busy(&high), "old text higher up, newer output below it, doesn't count");
     }
 
     #[test]
@@ -268,6 +343,20 @@ mod tests {
         assert!(!busy(&["Switch Model", "> Gemini", "↑/↓ Navigate · esc to cancel"]));
         assert!(!busy(&["Requesting permission for:", "esc to cancel"]));
         assert!(!busy(&["The hint says esc to cancel the operation."]));
+    }
+
+    #[test]
+    fn reads_the_working_line_and_questions() {
+        let screen = |lines: &[&str]| lines.iter().map(|l| l.to_string()).collect::<Vec<_>>();
+        assert_eq!(status_line(&screen(&["x", "✻ Cogitating… (12s · ↓ 1.2k tokens · esc to interrupt)", ""])).as_deref(), Some("Cogitating… (12s · ↓ 1.2k tokens)"));
+        assert_eq!(status_line(&screen(&["• Working (5s • esc to interrupt)"])).as_deref(), Some("Working (5s)"), "Codex's line, its hint cut");
+        assert_eq!(status_line(&screen(&["> ready"])), None);
+        let mut short = screen(&["> go", "", "✻ Cogitating… (2s · esc to interrupt)"]);
+        short.extend(std::iter::repeat_n(String::new(), 30));
+        assert!(is_busy(&short), "a screen not yet full, its working line near the top");
+        assert!(wants_answer(&screen(&["Do you want to proceed?", "❯ 1. Yes", "  2. No"])));
+        assert!(wants_answer(&screen(&["Switch Model", "> Gemini 3.8 Flash", "Keyboard: ↑/↓ Navigate  enter Select  esc Go Back"])));
+        assert!(!wants_answer(&screen(&["> fix the build", "✻ Cogitating… (3s · esc to interrupt)"])), "working is not a question");
     }
 
     #[test]

@@ -2,7 +2,9 @@
 //! box. Claude and Codex both turn a pasted image path into "[Image #N]", the same as pasting a
 //! screenshot into them directly; other files are referenced in the text.
 
-use gpui::{ClipboardEntry, ExternalPaths, ImageFormat, ObjectFit, StyledImage};
+use gpui::{App, ClipboardEntry, ExternalPaths, ImageFormat, ObjectFit, StyledImage};
+use windows::Win32::Foundation::HWND;
+use wry::raw_window_handle::{HasWindowHandle, RawWindowHandle};
 
 use super::*;
 use crate::i18n::zh;
@@ -52,8 +54,8 @@ fn agents_take(path: &Path) -> bool {
 
 /// Puts an image onto the Windows clipboard as both CF_DIB and PNG so `agy`'s native Ctrl+V
 /// (`edit.paste`) attaches it cleanly as `[Attachment: ...]` instead of a raw file path.
-fn put_image_on_clipboard(path: &Path) -> bool {
-    use windows::Win32::Foundation::HANDLE;
+fn put_image_on_clipboard(path: &Path, owner: HWND) -> bool {
+    use windows::Win32::Foundation::{GlobalFree, HANDLE};
     use windows::Win32::System::DataExchange::{CloseClipboard, EmptyClipboard, OpenClipboard, RegisterClipboardFormatW, SetClipboardData};
     use windows::Win32::System::Memory::{GMEM_MOVEABLE, GlobalAlloc, GlobalLock, GlobalUnlock};
 
@@ -94,19 +96,28 @@ fn put_image_on_clipboard(path: &Path) -> bool {
     };
 
     unsafe {
-        if OpenClipboard(None).is_err() {
+        if OpenClipboard(Some(owner)).is_err() {
             return false;
         }
-        let _ = EmptyClipboard();
+        if EmptyClipboard().is_err() {
+            let _ = CloseClipboard();
+            return false;
+        }
         let write_fmt = |fmt: u32, data: &[u8]| -> bool {
             let Ok(hmem) = GlobalAlloc(GMEM_MOVEABLE, data.len()) else { return false };
             let ptr = GlobalLock(hmem) as *mut u8;
             if ptr.is_null() {
+                let _ = GlobalFree(Some(hmem));
                 return false;
             }
             std::ptr::copy_nonoverlapping(data.as_ptr(), ptr, data.len());
             let _ = GlobalUnlock(hmem);
-            SetClipboardData(fmt, Some(HANDLE(hmem.0))).is_ok()
+            if SetClipboardData(fmt, Some(HANDLE(hmem.0))).is_ok() {
+                true
+            } else {
+                let _ = GlobalFree(Some(hmem));
+                false
+            }
         };
         let ok_dib = write_fmt(8, &dib); // CF_DIB
         let png_fmt = RegisterClipboardFormatW(windows::core::w!("PNG"));
@@ -170,7 +181,18 @@ impl CrewApp {
         if self.active().is_none_or(|o| o.agent == "ssh") {
             return false;
         }
-        let Some(item) = cx.read_from_clipboard() else { return false };
+        let Some((paths, text)) = self.read_clipboard_attachments(cx) else { return false };
+        // Text copied together with an image (from a browser, say) still goes in the box.
+        if let Some(text) = text.filter(|_| paths.iter().any(|p| p.starts_with(self.attachment_dir()))) {
+            self.composer.update(cx, |c, cx| c.insert(text, window, cx));
+        }
+        self.add_attachments(paths, window, cx);
+        true
+    }
+
+    pub(super) fn read_clipboard_attachments(&self, cx: &App) -> Option<(Vec<PathBuf>, Option<String>)> {
+        let item = cx.read_from_clipboard()?;
+        let dir = self.attachment_dir();
         let mut paths = Vec::new();
         let mut text = None;
         for entry in item.entries() {
@@ -186,7 +208,6 @@ impl CrewApp {
                         ImageFormat::Bmp => "bmp",
                         _ => "png",
                     };
-                    let dir = self.attachment_dir();
                     let file = dir.join(format!("pasted-{}.{ext}", unique_stamp()));
                     let bytes = converted.as_deref().unwrap_or(&image.bytes);
                     if std::fs::create_dir_all(&dir).is_ok() && std::fs::write(&file, bytes).is_ok() {
@@ -196,15 +217,7 @@ impl CrewApp {
                 ClipboardEntry::String(s) => text = Some(s.text().clone()),
             }
         }
-        if paths.is_empty() {
-            return false;
-        }
-        // Text copied together with an image (from a browser, say) still goes in the box.
-        if let Some(text) = text.filter(|_| paths.iter().any(|p| p.starts_with(self.attachment_dir()))) {
-            self.composer.update(cx, |c, cx| c.insert(text, window, cx));
-        }
-        self.add_attachments(paths, window, cx);
-        true
+        (!paths.is_empty()).then_some((paths, text))
     }
 
     pub(super) fn drop_attachments(&mut self, dropped: &ExternalPaths, window: &mut Window, cx: &mut Context<Self>) {
@@ -214,6 +227,11 @@ impl CrewApp {
     /// Sends the session's files with the message, then Enter. Runs on its own: images need a
     /// moment each for the agent to take them in.
     pub(super) fn send_with_attachments(&mut self, key: u64, text: &str, window: &mut Window, cx: &mut Context<Self>) {
+        // In the chat, what you sent shows first; the terminal gets it after.
+        if let Some(o) = self.open.iter().find(|o| o.key == key) {
+            let images: Vec<PathBuf> = o.attachments.iter().filter(|f| f.is_image).map(|f| f.path.clone()).collect();
+            self.show_sent(key, text, images);
+        }
         let Some(o) = self.open.iter_mut().find(|o| o.key == key) else { return };
         let files = std::mem::take(&mut o.attachments);
         let codex = o.agent == "codex";
@@ -235,13 +253,18 @@ impl CrewApp {
             .collect();
         let joined = [refs.join(" "), text.trim().to_string()].into_iter().filter(|s| !s.is_empty()).collect::<Vec<_>>().join(" ");
         let body = self.with_skills(key, &joined);
+        let body = self.expand_session_refs(&body);
         let body = agents_panel::with_agent_note(&body, &self.roster).replace("\r\n", "\r").replace('\n', "\r");
         let images: Vec<PathBuf> = files.iter().filter(|f| f.is_image).map(|f| f.path.clone()).collect();
+        let clipboard_owner = window.window_handle().ok().and_then(|handle| match handle.as_raw() {
+            RawWindowHandle::Win32(handle) => Some(HWND(handle.hwnd.get() as *mut _)),
+            _ => None,
+        });
         cx.spawn(async move |_, cx| {
             let ex = cx.background_executor().clone();
             for image in &images {
                 let mut pasted_natively = false;
-                if agy && put_image_on_clipboard(image) {
+                if agy && clipboard_owner.is_some_and(|owner| put_image_on_clipboard(image, owner)) {
                     let before = term.screen_text();
                     term.write(b"\x16"); // Ctrl+V -> agy's native edit.paste
                     for _ in 0..12 {

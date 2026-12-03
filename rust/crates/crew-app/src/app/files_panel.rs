@@ -311,6 +311,7 @@ impl CrewApp {
                     Some(leaf) => self.layout.focus = leaf,
                     None => self.layout.split(Dir::Row),
                 }
+                self.tool_page = None;
                 self.layout.show(FILE_KEY);
             }
         }

@@ -85,15 +85,51 @@ impl crate::Service {
         install_skill(self.paths())
     }
 
+    pub fn sync_team_skill(&self, enabled: bool) {
+        sync_team_skill(self.paths(), enabled);
+    }
+
     pub fn write_codex_rules(&self) {
         write_codex_rules(self.paths(), true);
     }
 }
 
 const SKILL: &str = include_str!("skill.md");
+const TEAM_SKILL: &str = include_str!("team_skill.md");
 
 fn skill_targets(paths: &Paths) -> [PathBuf; 2] {
     [paths.home.join(".claude").join("skills").join("crew-ssh").join("SKILL.md"), paths.codex_home.join("skills").join("crew-ssh").join("SKILL.md")]
+}
+
+fn team_skill_targets(paths: &Paths) -> [PathBuf; 3] {
+    [
+        paths.home.join(".claude").join("skills").join("crew-team").join("SKILL.md"),
+        paths.codex_home.join("skills").join("crew-team").join("SKILL.md"),
+        paths.home.join(".agents").join("skills").join("crew-team").join("SKILL.md"),
+    ]
+}
+
+/// Installs or removes the `crew-team` skill across Claude Code, Codex, and Antigravity
+/// in sync with Crew's Agent Team toggle, so agents automatically know how to form teams,
+/// manage shared tasks, and message peers without extra prompt hacks.
+pub fn sync_team_skill(paths: &Paths, enabled: bool) {
+    for t in team_skill_targets(paths) {
+        if enabled {
+            if std::fs::read_to_string(&t).ok().as_deref() != Some(TEAM_SKILL) {
+                if let Some(dir) = t.parent() {
+                    let _ = std::fs::create_dir_all(dir);
+                }
+                let _ = std::fs::write(&t, TEAM_SKILL);
+            }
+        } else if let Ok(old) = std::fs::read_to_string(&t) {
+            if old.contains("# Crew Agent Team") {
+                let _ = std::fs::remove_file(&t);
+                if let Some(dir) = t.parent() {
+                    let _ = std::fs::remove_dir(dir);
+                }
+            }
+        }
+    }
 }
 
 pub fn install_skill(paths: &Paths) -> Vec<PathBuf> {

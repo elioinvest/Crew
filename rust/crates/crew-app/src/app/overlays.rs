@@ -12,6 +12,8 @@ pub(super) struct MenuEntry {
     danger: bool,
     pub(super) separator: bool,
     pub(super) checked: bool,
+    pub(super) footer: bool,
+    pub(super) icon: Option<&'static str>,
     pub(super) hint: SharedString,
     pub(super) action: Action,
 }
@@ -19,7 +21,7 @@ pub(super) struct MenuEntry {
 pub(super) fn entry(label: impl Into<SharedString>, action: impl Fn(&mut CrewApp, &mut Window, &mut Context<CrewApp>) + 'static) -> MenuEntry {
     let label: SharedString = label.into();
     let label = crate::i18n::lookup(&label).map_or(label, Into::into);
-    MenuEntry { label, danger: false, separator: false, checked: false, hint: SharedString::default(), action: Rc::new(action) }
+    MenuEntry { label, danger: false, separator: false, checked: false, footer: false, icon: None, hint: SharedString::default(), action: Rc::new(action) }
 }
 
 impl MenuEntry {
@@ -35,6 +37,16 @@ impl MenuEntry {
 
     pub(super) fn checked(mut self, on: bool) -> Self {
         self.checked = on;
+        self
+    }
+
+    pub(super) fn footer(mut self) -> Self {
+        self.footer = true;
+        self
+    }
+
+    pub(super) fn icon(mut self, path: &'static str) -> Self {
+        self.icon = Some(path);
         self
     }
 
@@ -198,7 +210,7 @@ impl CrewApp {
             .border_1()
             .cursor_pointer()
             .text_size(px(13.))
-            .when(primary, |d| d.bg(c.accent).border_color(c.accent).text_color(gpui::white()))
+            .when(primary, |d| d.bg(c.primary).border_color(c.primary).text_color(c.on_primary))
             .when(!primary, |d| d.border_color(c.border).text_color(c.text).hover(move |s| s.bg(c.hover)))
             .child(label.into())
     }
@@ -243,9 +255,10 @@ impl CrewApp {
     pub(super) fn render_menu(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
         let c = self.colors;
         let menu = self.menu.as_ref()?;
-        let any_checked = menu.entries.iter().any(|e| e.checked);
+        let any_checked = menu.entries.iter().any(|e| !e.footer && e.checked);
+        let any_icon = menu.entries.iter().any(|e| !e.footer && e.icon.is_some());
         let corner = if menu.above { gpui::Anchor::BottomLeft } else { gpui::Anchor::TopLeft };
-        let rows = menu.entries.iter().enumerate().map(|(i, e)| {
+        let rows: Vec<_> = menu.entries.iter().enumerate().filter(|(_, e)| !e.footer).map(|(i, e)| {
             let action = e.action.clone();
             div()
                 .when(e.separator, |d| d.mt(px(4.)).pt(px(4.)).border_t_1().border_color(c.border))
@@ -253,7 +266,7 @@ impl CrewApp {
                     div()
                         .id(("menu-entry", i))
                         .px(px(10.))
-                        .py(px(5.))
+                        .py(px(6.))
                         .rounded(px(6.))
                         .cursor_pointer()
                         .text_size(px(13.))
@@ -268,10 +281,55 @@ impl CrewApp {
                         .items_center()
                         .gap(px(8.))
                         .when(any_checked, |d| d.child(div().flex_none().w(px(14.)).when(e.checked, |d| d.child(Icon::new(IconName::Check).size(px(14.))))))
+                        .when(any_icon, |d| {
+                            d.child(
+                                div()
+                                    .flex_none()
+                                    .w(px(15.))
+                                    .flex()
+                                    .items_center()
+                                    .justify_center()
+                                    .text_color(if e.danger { gpui::rgb(0xd93d42).into() } else { c.muted })
+                                    .when_some(e.icon, |d, path| d.child(Icon::empty().path(path).size(px(14.)))),
+                            )
+                        })
                         .child(div().flex_none().child(e.label.clone()))
-                        .when(!e.hint.is_empty(), |d| d.child(div().flex_1().min_w(px(0.)).max_w(px(320.)).truncate().text_size(px(12.)).text_color(c.muted).child(e.hint.clone()))),
+                        .when(!e.hint.is_empty(), |d| {
+                            d.child(
+                                div()
+                                    .flex()
+                                    .flex_1()
+                                    .justify_end()
+                                    .min_w(px(16.))
+                                    .max_w(px(320.))
+                                    .child(div().truncate().text_size(px(12.)).text_color(c.muted).child(e.hint.clone())),
+                            )
+                        }),
                 )
-        });
+        }).collect();
+        let footer_items: Vec<_> = menu.entries.iter().enumerate().filter(|(_, e)| e.footer).map(|(i, e)| {
+            let action = e.action.clone();
+            div()
+                .id(("menu-entry", i))
+                .flex()
+                .flex_1()
+                .items_center()
+                .justify_center()
+                .px(px(8.))
+                .py(px(5.))
+                .rounded(px(6.))
+                .cursor_pointer()
+                .text_size(px(12.5))
+                .text_color(if e.danger { gpui::rgb(0xd93d42).into() } else { c.text })
+                .hover(move |s| s.bg(c.hover))
+                .on_click(cx.listener(move |app, _, window, cx| {
+                    app.menu = None;
+                    action(app, window, cx);
+                    cx.notify();
+                }))
+                .child(e.label.clone())
+        }).collect();
+        let has_footer = !footer_items.is_empty();
         Some(
             div()
                 .id("menu-backdrop")
@@ -288,7 +346,7 @@ impl CrewApp {
                             .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                             .flex()
                             .flex_col()
-                            .min_w(px(180.))
+                            .min_w(px(210.))
                             .max_w(px(420.))
                             .p(px(4.))
                             .rounded(px(10.))
@@ -296,7 +354,20 @@ impl CrewApp {
                             .border_1()
                             .border_color(c.border)
                             .shadow_md()
-                            .children(rows),
+                            .children(rows)
+                            .when(has_footer, |d| {
+                                d.child(
+                                    div()
+                                        .mt(px(4.))
+                                        .pt(px(4.))
+                                        .border_t_1()
+                                        .border_color(c.border)
+                                        .flex()
+                                        .items_center()
+                                        .gap(px(4.))
+                                        .children(footer_items),
+                                )
+                            }),
                     ),
                 ))
                 .into_any_element(),

@@ -234,7 +234,9 @@ fn read_codex_meta(file: &Path, meta: &std::fs::Metadata) -> Option<CodexMeta> {
     let mut first_prompt: Option<String> = None;
     for o in parse_lines(&head, false, size > CODEX_HEAD) {
         let payload = o.get("payload");
-        if o.get("type").and_then(Value::as_str) == Some("session_meta") {
+        // The file's own record comes first. A thread Codex spawned or forked goes on with a copy of
+        // its parent's, which would otherwise pass it off as the parent conversation.
+        if o.get("type").and_then(Value::as_str) == Some("session_meta") && info.is_none() {
             if let Some(p) = payload.filter(|p| !p.is_null()) {
                 info = Some(p.clone());
             }
@@ -387,6 +389,186 @@ fn is_inside(child: &Path, parent: &Path) -> bool {
     let c = norm(child);
     let p = norm(parent);
     c == p || c.starts_with(&format!("{p}\\")) || c.starts_with(&format!("{p}/"))
+}
+
+/// A native sub-agent session spawned directly by Claude Code, Codex, Antigravity or Harness,
+/// discovered read-only from its local transcript on disk.
+#[derive(Clone, Debug, PartialEq)]
+pub struct NativeSubagent {
+    pub id: String,
+    pub parent_id: String,
+    pub agent: String,
+    pub title: String,
+    pub file: PathBuf,
+    pub mtime: f64,
+    pub active: bool,
+}
+
+fn file_mtime_ms(path: &Path) -> f64 {
+    std::fs::metadata(path)
+        .and_then(|m| m.modified())
+        .ok()
+        .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+        .map_or(0., |d| d.as_millis() as f64)
+}
+
+fn short_title(text: &str) -> String {
+    let clean: String = text.split_whitespace().collect::<Vec<_>>().join(" ");
+    let mut out: String = clean.chars().take(60).collect();
+    if clean.chars().count() > 60 {
+        out.push('…');
+    }
+    out
+}
+
+fn scan_claude_subagents(root: &Path, now_ms: f64, out: &mut Vec<NativeSubagent>) {
+    let Ok(proj_dirs) = std::fs::read_dir(root) else { return };
+    for proj in proj_dirs.flatten().filter(|e| e.path().is_dir()) {
+        let Ok(children) = std::fs::read_dir(proj.path()) else { continue };
+        for session_dir in children.flatten().filter(|e| e.path().is_dir()) {
+            let sub_dir = session_dir.path().join("subagents");
+            if !sub_dir.is_dir() {
+                continue;
+            }
+            let parent_id = session_dir.file_name().to_string_lossy().to_string();
+            let Ok(files) = std::fs::read_dir(&sub_dir) else { continue };
+            for entry in files.flatten() {
+                let path = entry.path();
+                if path.extension().is_none_or(|x| x != "jsonl") {
+                    continue;
+                }
+                let mtime = file_mtime_ms(&path);
+                let stem = path.file_stem().map(|s| s.to_string_lossy().to_string()).unwrap_or_default();
+                let mut id = stem.clone();
+                let mut title = String::new();
+                if let Ok(file) = std::fs::File::open(&path) {
+                    let reader = std::io::BufReader::new(file);
+                    for line in std::io::BufRead::lines(reader).take(6).flatten() {
+                        if let Ok(v) = serde_json::from_str::<Value>(&line) {
+                            if let Some(aid) = v.get("agentId").and_then(Value::as_str).filter(|s| !s.is_empty()) {
+                                id = aid.to_string();
+                            }
+                            if title.is_empty() && v.get("type").and_then(Value::as_str) == Some("user") {
+                                if let Some(s) = v.pointer("/message/content").and_then(Value::as_str) {
+                                    if !s.trim_start().starts_with("<system-reminder>") {
+                                        title = short_title(s);
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+                if title.is_empty() {
+                    title = format!("Claude sub-agent {}", id.chars().take(8).collect::<String>());
+                }
+                out.push(NativeSubagent {
+                    id,
+                    parent_id: parent_id.clone(),
+                    agent: "claude".into(),
+                    title,
+                    file: path,
+                    mtime,
+                    active: mtime > 0. && (now_ms - mtime) < 15_000.,
+                });
+            }
+        }
+    }
+}
+
+fn scan_codex_subagents(codex_home: &Path, now_ms: f64, out: &mut Vec<NativeSubagent>) {
+    let sessions_dir = codex_home.join("sessions");
+    if !sessions_dir.is_dir() {
+        return;
+    }
+    let mut files = Vec::new();
+    list_files(&sessions_dir, &mut files);
+    for path in files {
+        let Ok(file) = std::fs::File::open(&path) else { continue };
+        let mut reader = std::io::BufReader::new(file);
+        let mut first = String::new();
+        if std::io::BufRead::read_line(&mut reader, &mut first).is_err() || !first.contains("subagent") && !first.contains("parent_thread_id") {
+            continue;
+        }
+        let Ok(v) = serde_json::from_str::<Value>(&first) else { continue };
+        let payload = v.get("payload").unwrap_or(&Value::Null);
+        let parent_id = payload
+            .get("parent_thread_id")
+            .or_else(|| payload.pointer("/source/subagent/thread_spawn/parent_thread_id"))
+            .and_then(Value::as_str)
+            .filter(|s| !s.is_empty());
+        let Some(parent_id) = parent_id else { continue };
+        let id = payload
+            .get("id")
+            .and_then(Value::as_str)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string)
+            .unwrap_or_else(|| path.file_stem().map(|s| s.to_string_lossy().to_string()).unwrap_or_default());
+        let mut title = payload
+            .get("agent_nickname")
+            .or_else(|| payload.get("agent_role"))
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .to_string();
+        if title.is_empty() {
+            for line in std::io::BufRead::lines(reader).take(12).flatten() {
+                if let Ok(ev) = serde_json::from_str::<Value>(&line) {
+                    if ev.get("type").and_then(Value::as_str) == Some("event_msg")
+                        && ev.pointer("/payload/type").and_then(Value::as_str) == Some("user_message")
+                    {
+                        if let Some(msg) = ev.pointer("/payload/message").and_then(Value::as_str) {
+                            title = short_title(msg);
+                            break;
+                        }
+                    }
+                }
+            }
+        }
+        if title.is_empty() {
+            title = format!("Codex sub-agent {}", id.chars().take(8).collect::<String>());
+        }
+        let mtime = file_mtime_ms(&path);
+        out.push(NativeSubagent {
+            id,
+            parent_id: parent_id.to_string(),
+            agent: "codex".into(),
+            title,
+            file: path,
+            mtime,
+            active: mtime > 0. && (now_ms - mtime) < 15_000.,
+        });
+    }
+}
+
+/// Discovers native sub-agent sessions read-only across Claude Code, Codex, Antigravity and Harness.
+pub fn scan_native_subagents(paths: &Paths, providers: &[ProviderHome]) -> Vec<NativeSubagent> {
+    let now_ms = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0., |d| d.as_millis() as f64);
+    let mut out = Vec::new();
+    scan_claude_subagents(&paths.claude_projects(), now_ms, &mut out);
+    scan_codex_subagents(&paths.codex_home, now_ms, &mut out);
+    for p in providers {
+        if p.cli == "claude" {
+            scan_claude_subagents(&p.home.join("projects"), now_ms, &mut out);
+        } else if p.cli == "codex" {
+            scan_codex_subagents(&p.home, now_ms, &mut out);
+        }
+    }
+    out.extend(crate::agy::subagents(paths));
+    for h in crate::harness::scan_child_sessions(paths) {
+        let title = if h.title.trim().is_empty() { "Sub-agent".into() } else { h.title };
+        out.push(NativeSubagent {
+            id: h.id,
+            parent_id: h.parent_id,
+            agent: crate::harness::AGENT.into(),
+            title,
+            file: h.file,
+            mtime: h.updated_at,
+            active: h.updated_at > 0. && (now_ms - h.updated_at) < 15_000.,
+        });
+    }
+    out.sort_by(|a, b| b.mtime.total_cmp(&a.mtime));
+    out
 }
 
 /// A custom provider's own folder, whose sessions carry its id.
@@ -628,6 +810,10 @@ mod tests {
         std::fs::write(dir.join("rollout-b.jsonl"), meta("b", "exec".into())).unwrap();
         std::fs::write(dir.join("rollout-c.jsonl"), meta("c", serde_json::json!({"subagent":{}}))).unwrap();
         std::fs::write(dir.join("rollout-d.jsonl"), meta("d", "cli".into())).unwrap();
+        // A sub-agent Codex spawned: its own record, then a copy of its parent's.
+        let spawned = serde_json::json!({"subagent":{"thread_spawn":{"parent_thread_id":"a"}}});
+        std::fs::write(dir.join("rollout-e.jsonl"), format!("{}
+{}", serde_json::json!({"type":"session_meta","payload":{"id":"e","cwd":cwd,"source":spawned,"forked_from_id":"a"}}), meta("a", "cli".into()))).unwrap();
         std::fs::write(d.join(".codex/session_index.jsonl"), format!("{}\n", serde_json::json!({"id":"d","thread_name":"Named"}))).unwrap();
         let mut c = Config::load(&paths);
         let (list, _) = scan_projects(&paths, &mut c, &[]);

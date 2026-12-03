@@ -118,9 +118,9 @@ pub(super) fn with_agent_note(text: &str, roster: &[RosterAgent]) -> String {
     if names.is_empty() {
         return text.to_string();
     }
-    let verb = if names.len() > 1 { "are agents" } else { "is an agent" };
+    let verb = if names.len() > 1 { "are saved agents" } else { "is a saved agent" };
     format!(
-        "{text}\n\n(Crew: {} {verb} you can hand work to, in this folder. Run one with crew ask <name> \"<complete task with the context it needs>\": it waits and prints the agent's answer. To run several at once, add --bg to each (it prints a run id), then crew wait <ids>. Follow my message for what runs when, one after another or together. Give these commands a 10-minute timeout; on exit status 3, run crew wait <id> again. See crew --help.)",
+        "{text}\n\n(Crew: {} {verb} you can hand work to as sub-agents, in this folder. Start one with crew subagent --agent <name> \"<complete task with the context it needs>\": it returns at once, and the agent's answer is delivered to you as a new message when it finishes. Start several together for parallel work, and follow my message for what runs when; when only waiting remains, end your turn instead of polling. See crew --help.)",
         names.join(", ")
     )
 }
@@ -142,7 +142,7 @@ impl CrewApp {
         cx.notify();
     }
 
-    fn add_agent_menu(&mut self, at: gpui::Point<Pixels>, cx: &mut Context<Self>) {
+    pub(super) fn add_agent_menu(&mut self, at: gpui::Point<Pixels>, cx: &mut Context<Self>) {
         let items: Vec<MenuEntry> = (0..TEMPLATES.len())
             .map(|i| {
                 entry(t(TEMPLATES[i].label), move |app, window, cx| {
@@ -555,7 +555,6 @@ impl CrewApp {
     }
 
     pub(super) fn render_roster(&self, cx: &mut Context<Self>) -> AnyElement {
-        let c = self.colors;
         let actions = self
             .icon_button("agents-add", IconName::Plus)
             .p(px(4.))
@@ -565,6 +564,19 @@ impl CrewApp {
             }))
             .into_any_element();
         let head = self.section_head("agents-toggle", "Agents", "agentsCollapsed", actions, cx);
+        let collapsed = self.config.bool("agentsCollapsed");
+        div()
+            .flex()
+            .flex_col()
+            .flex_none()
+            .max_h(relative(0.24))
+            .child(head)
+            .when(!collapsed, |d| d.child(div().id("agent-list").flex_1().min_h(px(0.)).overflow_y_scroll().pb(px(6.)).children(self.roster_rows("sidebar", cx))))
+            .into_any_element()
+    }
+
+    pub(super) fn roster_rows(&self, surface: &'static str, cx: &mut Context<Self>) -> Vec<AnyElement> {
+        let c = self.colors;
         let mut sorted: Vec<&RosterAgent> = self.roster.iter().collect();
         sorted.sort_by_key(|a| a.name.to_lowercase());
         let mut rows: Vec<AnyElement> = sorted
@@ -577,7 +589,7 @@ impl CrewApp {
                 };
                 let (edit, menu) = (a.clone(), a.clone());
                 div()
-                    .id(SharedString::from(format!("agent-{}", a.id)))
+                    .id(SharedString::from(format!("{surface}-agent-{}", a.id)))
                     .flex()
                     .items_center()
                     .gap(px(10.))
@@ -612,7 +624,7 @@ impl CrewApp {
                     .child(t("Add agents, then @-mention them in a session: \"build this, then have @CodeReviewerAgent check it\"."))
                     .child(
                         div()
-                            .id("agents-empty-add")
+                            .id(SharedString::from(format!("{surface}-agents-empty-add")))
                             .text_color(c.accent)
                             .cursor_pointer()
                             .on_mouse_down(MouseButton::Left, cx.listener(|app, e: &MouseDownEvent, _, cx| {
@@ -624,20 +636,13 @@ impl CrewApp {
                     .into_any_element(),
             );
         }
-        let collapsed = self.config.bool("agentsCollapsed");
-        div()
-            .flex()
-            .flex_col()
-            .flex_none()
-            .max_h(relative(0.24))
-            .child(head)
-            .when(!collapsed, |d| d.child(div().id("agent-list").flex_1().min_h(px(0.)).overflow_y_scroll().pb(px(6.)).children(rows)))
-            .into_any_element()
+        rows
     }
 
     // ---------- live cards for runs ----------
 
     pub(super) fn on_run(&mut self, run: PublicRun, cx: &mut Context<Self>) {
+        self.deliver_subagent_result(&run, cx);
         let finished = (run.status != "running").then(Instant::now);
         match self.run_cards.iter_mut().find(|c| c.run.id == run.id) {
             Some(card) => {
@@ -686,76 +691,10 @@ impl CrewApp {
     }
 
     pub(super) fn render_run_cards(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
-        let c = self.colors;
         if self.run_cards.is_empty() {
             return None;
         }
-        let danger: gpui::Hsla = gpui::rgb(0xd93d42).into();
-        let cards = self.run_cards.iter().map(|card| {
-            let r = &card.run;
-            let running = r.status == "running";
-            let edge = match r.status.as_str() {
-                "done" => c.running,
-                "failed" => danger,
-                "stopped" => c.muted,
-                _ => c.accent,
-            };
-            let caller = self.open.iter().find(|o| o.id == r.caller).and_then(|o| o.title.clone());
-            let id = SharedString::from(r.id.clone());
-            let (dismiss_id, stop_id, shown) = (r.id.clone(), r.id.clone(), r.clone());
-            let open_run = r.clone();
-            // Claude's and Antigravity's runs leave a conversation to resume.
-            let can_open = (r.cli == "claude" || r.cli == "agy") && r.session_id.is_some() && !running;
-            div()
-                .flex()
-                .flex_col()
-                .gap(px(4.))
-                .p(px(10.))
-                .rounded(px(10.))
-                .bg(c.main_bg)
-                .border_1()
-                .border_l_3()
-                .border_color(edge)
-                .shadow_md()
-                .text_size(px(12.5))
-                .child(
-                    div()
-                        .flex()
-                        .items_center()
-                        .gap(px(6.))
-                        .child(self.runner_icon(&r.cli))
-                        .child(div().font_weight(gpui::FontWeight::SEMIBOLD).child(r.agent.clone()))
-                        .when(running, |d| d.child(Spinner::new().color(c.accent).xsmall()))
-                        .child(div().flex_1().min_w(px(0.)).text_color(c.muted).child(format!("{} · {}", status_label(&r.status), elapsed_text(r))))
-                        .child(self.icon_button(SharedString::from(format!("run-x-{id}")), IconName::Close).p(px(2.)).on_click(cx.listener(move |app, _, _, cx| {
-                            app.run_cards.retain(|c| c.run.id != dismiss_id);
-                            cx.notify();
-                        }))),
-                )
-                .child(div().truncate().child(r.task.split_whitespace().collect::<Vec<_>>().join(" ")))
-                .when(!r.activity.is_empty(), |d| d.child(div().truncate().text_color(c.muted).child(r.activity.clone())))
-                .when_some(caller, |d, title| d.child(div().truncate().text_color(c.muted).child(if zh() { format!("来自 {title}") } else { format!("for {title}") })))
-                .child(
-                    div()
-                        .flex()
-                        .gap(px(6.))
-                        .pt(px(2.))
-                        .map(|d| {
-                            if running {
-                                d.child(self.button(SharedString::from(format!("run-stop-{id}")), t("Stop"), false).on_click(cx.listener(move |app, _, _, _| app.service.stop_run(&stop_id))))
-                            } else {
-                                let label = if shown.status == "done" { t("Result") } else { t("Details") };
-                                d.child(self.button(SharedString::from(format!("run-result-{id}")), label, false).on_click(cx.listener(move |app, _, _, cx| {
-                                    app.run_result = Some(RunResult { run: shown.clone() });
-                                    cx.notify();
-                                })))
-                            }
-                        })
-                        .when(can_open, |d| {
-                            d.child(self.button(SharedString::from(format!("run-open-{id}")), t("Open"), false).on_click(cx.listener(move |app, _, window, cx| app.open_run_session(&open_run, window, cx))))
-                        }),
-                )
-        });
+        let cards = self.run_cards.iter().map(|card| self.run_card(&card.run, false, cx));
         Some(
             div()
                 .id("run-cards")
@@ -770,6 +709,75 @@ impl CrewApp {
                 .children(cards)
                 .into_any_element(),
         )
+    }
+
+    pub(super) fn run_card(&self, r: &PublicRun, in_task_center: bool, cx: &mut Context<Self>) -> AnyElement {
+        let c = self.colors;
+        let danger: gpui::Hsla = gpui::rgb(0xd93d42).into();
+        let running = r.status == "running";
+        let edge = match r.status.as_str() {
+            "done" => c.running,
+            "failed" => danger,
+            "stopped" => c.muted,
+            _ => c.accent,
+        };
+        let caller = self.open.iter().find(|o| o.id == r.caller).and_then(|o| o.title.clone());
+        let id = SharedString::from(r.id.clone());
+        let (dismiss_id, stop_id, shown) = (r.id.clone(), r.id.clone(), r.clone());
+        let open_run = r.clone();
+        // Claude's and Antigravity's runs leave a conversation to resume.
+        let can_open = (r.cli == "claude" || r.cli == "agy") && r.session_id.is_some() && !running;
+        div()
+            .id(SharedString::from(format!("run-card-{id}")))
+            .flex()
+            .flex_col()
+            .gap(px(4.))
+            .p(px(10.))
+            .rounded(px(10.))
+            .bg(c.main_bg)
+            .border_1()
+            .border_l_3()
+            .border_color(edge)
+            .when(!in_task_center, |d| d.shadow_md())
+            .text_size(px(12.5))
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(px(6.))
+                    .child(self.runner_icon(&r.cli))
+                    .child(div().font_weight(gpui::FontWeight::SEMIBOLD).child(r.agent.clone()))
+                    .when(running, |d| d.child(Spinner::new().color(c.accent).xsmall()))
+                    .child(div().flex_1().min_w(px(0.)).text_color(c.muted).child(format!("{} · {}", status_label(&r.status), elapsed_text(r))))
+                    .when(!in_task_center, |d| d.child(self.icon_button(SharedString::from(format!("run-x-{id}")), IconName::Close).p(px(2.)).on_click(cx.listener(move |app, _, _, cx| {
+                        app.run_cards.retain(|c| c.run.id != dismiss_id);
+                        cx.notify();
+                    })))),
+            )
+            .child(div().truncate().child(r.task.split_whitespace().collect::<Vec<_>>().join(" ")))
+            .when(in_task_center, |d| d.child(div().truncate().text_color(c.muted).child(r.cwd.clone())))
+            .when(!r.activity.is_empty(), |d| d.child(div().truncate().text_color(c.muted).child(r.activity.clone())))
+            .when_some(caller, |d, title| d.child(div().truncate().text_color(c.muted).child(if zh() { format!("来自 {title}") } else { format!("for {title}") })))
+            .child(
+                div()
+                    .flex()
+                    .gap(px(6.))
+                    .pt(px(2.))
+                    .map(|d| {
+                        if running {
+                            d.child(self.button(SharedString::from(format!("run-stop-{id}")), t("Stop"), false).on_click(cx.listener(move |app, _, _, _| app.service.stop_run(&stop_id))))
+                        } else {
+                            let label = if shown.status == "done" { t("Result") } else { t("Details") };
+                            d.child(self.button(SharedString::from(format!("run-result-{id}")), label, false).on_click(cx.listener(move |app, _, _, cx| {
+                                app.run_result = Some(RunResult { run: shown.clone() });
+                                cx.notify();
+                            })))
+                        }
+                    })
+                    .when(can_open, |d| {
+                        d.child(self.button(SharedString::from(format!("run-open-{id}")), t("Open"), false).on_click(cx.listener(move |app, _, window, cx| app.open_run_session(&open_run, window, cx))))
+                    }),
+            ).into_any_element()
     }
 
     pub(super) fn render_run_result(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
@@ -832,14 +840,14 @@ mod tests {
         assert_eq!(with_agent_note("no mention", &roster), "no mention");
         assert_eq!(with_agent_note("ask @Reviewer2", &roster), "ask @Reviewer2", "a longer name isn't this agent");
         let one = with_agent_note("have @reviewer check it", &roster);
-        assert!(one.contains("(Crew: @Reviewer is an agent"), "{one}");
+        assert!(one.contains("(Crew: @Reviewer is a saved agent") && one.contains("crew subagent --agent"), "{one}");
         let two = with_agent_note("@Reviewer then @Tester.", &roster);
-        assert!(two.contains("@Reviewer, @Tester are agents"), "{two}");
+        assert!(two.contains("@Reviewer, @Tester are saved agents"), "{two}");
     }
 
     #[test]
     fn elapsed_time_reads_like_the_other_app() {
-        let run = PublicRun { id: String::new(), agent: String::new(), cli: String::new(), task: String::new(), cwd: String::new(), caller: String::new(), status: "done".into(), activity: String::new(), started_at: 1000, ended_at: 96_000, result: String::new(), error: String::new(), session_id: None };
+        let run = PublicRun { id: String::new(), agent: String::new(), name: String::new(), notify: false, cli: String::new(), task: String::new(), cwd: String::new(), caller: String::new(), status: "done".into(), activity: String::new(), started_at: 1000, ended_at: 96_000, result: String::new(), error: String::new(), session_id: None };
         assert_eq!(elapsed_text(&run), "1m 35s");
     }
 }

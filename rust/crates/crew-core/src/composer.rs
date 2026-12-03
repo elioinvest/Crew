@@ -968,11 +968,17 @@ pub fn live_sessions(paths: &Paths, homes: &[ProviderHome], codex_files: &[(Stri
 // ---------- rename and delete ----------
 
 /// Claude: the same record Claude Code's /rename writes. Codex: the same entry Codex appends to its
-/// name index. Either way the agent's own resume picker shows the new name too.
+/// name index. Antigravity: updates its summary database. Harness: appends a `session/title` event.
 pub fn rename_session(paths: &Paths, homes: &[ProviderHome], id: &str, title: &str, agent: &str) -> bool {
     let title = title.trim();
     if title.is_empty() || !looks_like_id(id) {
         return false;
+    }
+    if agent == "agy" {
+        return crate::agy::rename(paths, id, title);
+    }
+    if agent == crate::harness::AGENT {
+        return crate::harness::rename_session(paths, id, title);
     }
     let (file, line) = if agent == "codex" {
         let home = codex_session_file(paths, homes, id).map_or_else(|| paths.codex_home.clone(), |x| x.1);
@@ -984,7 +990,7 @@ pub fn rename_session(paths: &Paths, homes: &[ProviderHome], id: &str, title: &s
     std::fs::OpenOptions::new().create(true).append(true).open(file).and_then(|mut f| writeln!(f, "{line}")).is_ok()
 }
 
-/// A Claude session's file goes to the Recycle Bin. Codex deletes its own, for good.
+/// A Claude or Harness session's file goes to the Recycle Bin. Codex deletes its own, for good.
 pub fn delete_session(paths: &Paths, homes: &[ProviderHome], id: &str, agent: &str, codex_command: &str, was_running: bool) -> Result<(), String> {
     use std::os::windows::process::CommandExt;
     if !looks_like_id(id) {
@@ -992,6 +998,9 @@ pub fn delete_session(paths: &Paths, homes: &[ProviderHome], id: &str, agent: &s
     }
     if agent == "agy" {
         return crate::agy::delete(paths, id, was_running);
+    }
+    if agent == crate::harness::AGENT {
+        return crate::harness::delete_session(paths, id);
     }
     if agent != "codex" {
         let file = claude_session_file(paths, homes, id).ok_or("The session's file wasn't found.")?;

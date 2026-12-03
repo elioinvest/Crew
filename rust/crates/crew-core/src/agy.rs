@@ -224,11 +224,153 @@ fn remove_from_index(db: &Path, id: &str) -> rusqlite::Result<()> {
     Ok(())
 }
 
+/// Renames an Antigravity conversation in its local SQLite summary index.
+pub fn rename(paths: &Paths, id: &str, title: &str) -> bool {
+    let title = title.trim();
+    if title.is_empty() {
+        return false;
+    }
+    let db = index(paths);
+    if !db.exists() {
+        return false;
+    }
+    let Ok(conn) = Connection::open(&db) else { return false };
+    let _ = conn.busy_timeout(std::time::Duration::from_secs(5));
+    conn.execute("UPDATE conversation_summaries SET title = ?1 WHERE conversation_id = ?2", rusqlite::params![title, id])
+        .is_ok_and(|n| n > 0)
+}
+
+fn copy_dir_all(src: &Path, dst: &Path) -> std::io::Result<()> {
+    std::fs::create_dir_all(dst)?;
+    for entry in std::fs::read_dir(src)? {
+        let entry = entry?;
+        let to = dst.join(entry.file_name());
+        if entry.file_type()?.is_dir() {
+            copy_dir_all(&entry.path(), &to)?;
+        } else {
+            std::fs::copy(entry.path(), to)?;
+        }
+    }
+    Ok(())
+}
+
+/// Forks an Antigravity conversation by cloning its conversation database, brain folder,
+/// annotations and summary row under a new UUID.
+pub fn fork(paths: &Paths, id: &str) -> Result<String, String> {
+    let home = paths.home.join(".gemini").join("antigravity-cli");
+    let src_db = home.join("conversations").join(format!("{id}.db"));
+    if !src_db.exists() {
+        return Err("The conversation database wasn't found.".into());
+    }
+    let new_id = uuid::Uuid::new_v4().to_string();
+    let dst_db = home.join("conversations").join(format!("{new_id}.db"));
+    let cloned = Connection::open(&src_db)
+        .and_then(|conn| {
+            let _ = conn.busy_timeout(std::time::Duration::from_secs(5));
+            conn.execute("VACUUM INTO ?1", [dst_db.to_string_lossy().as_ref()])
+        })
+        .is_ok();
+    if !cloned {
+        std::fs::copy(&src_db, &dst_db).map_err(|e| e.to_string())?;
+    }
+    let src_ann = home.join("annotations").join(format!("{id}.pbtxt"));
+    if src_ann.exists() {
+        let _ = std::fs::copy(&src_ann, home.join("annotations").join(format!("{new_id}.pbtxt")));
+    }
+    let src_brain = home.join("brain").join(id);
+    if src_brain.is_dir() {
+        let _ = copy_dir_all(&src_brain, &home.join("brain").join(&new_id));
+    }
+    let db = index(paths);
+    if db.exists() {
+        let conn = Connection::open(&db).map_err(|e| e.to_string())?;
+        let _ = conn.busy_timeout(std::time::Duration::from_secs(5));
+        let now = chrono::Utc::now().to_rfc3339();
+        let row: rusqlite::Result<(String, String, i64, String)> = conn.query_row(
+            "SELECT title, preview, step_count, workspace_uris FROM conversation_summaries WHERE conversation_id = ?1",
+            [id],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+        );
+        if let Ok((title, preview, step_count, workspace_uris)) = row {
+            let base = if title.trim().is_empty() { preview.trim() } else { title.trim() };
+            let new_title = if base.is_empty() { String::new() } else { format!("{base} (Fork)") };
+            let _ = conn.execute(
+                "INSERT INTO conversation_summaries (conversation_id, title, preview, step_count, last_modified_time, workspace_uris, parent_conversation_id, nesting_depth)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, '', 0)",
+                rusqlite::params![new_id, new_title, preview, step_count, now, workspace_uris],
+            );
+        }
+    }
+    Ok(new_id)
+}
+
 /// The conversations to list: the top-level ones that were started from a folder and have had a
 /// prompt. Sub-agents' conversations aren't ones to resume.
 pub fn sessions(paths: &Paths) -> Vec<Session> {
     let db = index(paths);
     read(&db).unwrap_or_default()
+}
+
+/// Native Antigravity sub-agent conversations (`parent_conversation_id != ''`), read-only from the
+/// local summary index and transcript logs.
+pub fn subagents(paths: &Paths) -> Vec<crate::sessions::NativeSubagent> {
+    let db = index(paths);
+    if !db.exists() {
+        return Vec::new();
+    }
+    let Ok(conn) = Connection::open_with_flags(&db, OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX) else {
+        return Vec::new();
+    };
+    let Ok(mut q) = conn.prepare(
+        "SELECT conversation_id, parent_conversation_id, title, preview, CAST(last_modified_time AS TEXT)
+         FROM conversation_summaries
+         WHERE parent_conversation_id != ''",
+    ) else {
+        return Vec::new();
+    };
+    let Ok(rows) = q.query_map([], |r| {
+        Ok((
+            r.get::<_, String>(0)?,
+            r.get::<_, String>(1)?,
+            r.get::<_, String>(2)?,
+            r.get::<_, String>(3)?,
+            r.get::<_, Option<String>>(4)?,
+        ))
+    }) else {
+        return Vec::new();
+    };
+    let brain = paths.home.join(".gemini").join("antigravity-cli").join("brain");
+    let now_ms = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0., |d| d.as_millis() as f64);
+    let mut out = Vec::new();
+    for (id, parent_id, title, preview, modified) in rows.flatten() {
+        let file = brain.join(&id).join(".system_generated").join("logs").join("transcript.jsonl");
+        if !file.is_file() {
+            continue;
+        }
+        let file_mtime = std::fs::metadata(&file)
+            .and_then(|m| m.modified())
+            .ok()
+            .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+            .map_or(0., |d| d.as_millis() as f64);
+        let mtime = modified.as_deref().and_then(millis).unwrap_or(0.).max(file_mtime);
+        let label = [title, preview]
+            .into_iter()
+            .map(|t| t.split_whitespace().collect::<Vec<_>>().join(" "))
+            .find(|t| !t.is_empty())
+            .unwrap_or_else(|| "Antigravity sub-agent".into());
+        out.push(crate::sessions::NativeSubagent {
+            id,
+            parent_id,
+            agent: "agy".into(),
+            title: label,
+            file,
+            mtime,
+            active: file_mtime > 0. && (now_ms - file_mtime) < 15_000.,
+        });
+    }
+    out
 }
 
 fn read(db: &Path) -> rusqlite::Result<Vec<Session>> {
@@ -332,6 +474,40 @@ mod tests {
         assert!(home.join("brain").join(kept).exists() && home.join("conversations").join(format!("{kept}.db")).exists());
         let ids: Vec<String> = read(&index(&paths)).unwrap().into_iter().map(|s| s.id).collect();
         assert_eq!(ids, [kept]);
+    }
+
+    #[test]
+    fn renames_and_forks_a_conversation() {
+        let d = std::env::temp_dir().join(format!("crew-agy-rf-{}", uuid::Uuid::new_v4()));
+        let paths = Paths { home: d.clone(), data_dir: d.join("data"), codex_home: d.join(".codex") };
+        let home = d.join(".gemini/antigravity-cli");
+        let orig = "aaaaaaaa-1111-2222-3333-444444444444";
+        std::fs::create_dir_all(home.join("brain").join(orig)).unwrap();
+        std::fs::create_dir_all(home.join("conversations")).unwrap();
+        std::fs::create_dir_all(home.join("annotations")).unwrap();
+        std::fs::write(home.join("brain").join(orig).join("note.txt"), "hello").unwrap();
+        std::fs::write(home.join("annotations").join(format!("{orig}.pbtxt")), "ann").unwrap();
+        let conv = Connection::open(home.join("conversations").join(format!("{orig}.db"))).unwrap();
+        conv.execute_batch("CREATE TABLE steps (id INTEGER PRIMARY KEY, body TEXT); INSERT INTO steps VALUES (1, 'ok');").unwrap();
+        drop(conv);
+        let c = Connection::open(index(&paths)).unwrap();
+        c.execute_batch("CREATE TABLE conversation_summaries (conversation_id text, title text NOT NULL DEFAULT '', preview text NOT NULL DEFAULT '', step_count integer NOT NULL DEFAULT 0, last_modified_time datetime NOT NULL, workspace_uris text NOT NULL, parent_conversation_id text NOT NULL DEFAULT '', nesting_depth integer NOT NULL DEFAULT 0);").unwrap();
+        c.execute("INSERT INTO conversation_summaries VALUES (?1, 'Old', 'prev', 2, '2026-11-19 23:09:53+08:00', 'file:///d:/w', '', 0)", [orig]).unwrap();
+        drop(c);
+
+        assert!(rename(&paths, orig, "New Title"));
+        let found = sessions(&paths);
+        assert_eq!(found[0].title.as_deref(), Some("New Title"));
+
+        let forked = fork(&paths, orig).unwrap();
+        assert_ne!(forked, orig);
+        assert!(home.join("conversations").join(format!("{forked}.db")).exists());
+        assert!(home.join("brain").join(&forked).join("note.txt").exists());
+        let all = sessions(&paths);
+        assert_eq!(all.len(), 2);
+        let forked_row = all.iter().find(|s| s.id == forked).unwrap();
+        assert_eq!(forked_row.title.as_deref(), Some("New Title (Fork)"));
+        let _ = std::fs::remove_dir_all(d);
     }
 
     #[test]

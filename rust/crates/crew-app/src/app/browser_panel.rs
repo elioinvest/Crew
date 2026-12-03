@@ -9,11 +9,12 @@ use std::sync::mpsc::{Receiver, Sender, channel};
 use crew_core::browser::{HOME_URL, host_of, normalize_url};
 use gpui::{Focusable, Image, ImageFormat, Subscription, Task, canvas, img};
 use webview2_com::AcceleratorKeyPressedEventHandler;
-use webview2_com::Microsoft::Web::WebView2::Win32::{COREWEBVIEW2_KEY_EVENT_KIND, COREWEBVIEW2_KEY_EVENT_KIND_KEY_DOWN};
+use webview2_com::Microsoft::Web::WebView2::Win32::{COREWEBVIEW2_KEY_EVENT_KIND, COREWEBVIEW2_KEY_EVENT_KIND_KEY_DOWN, ICoreWebView2Environment};
+use windows::Win32::Foundation::ERROR_BUSY;
 use windows::Win32::UI::Input::KeyboardAndMouse::{GetFocus, GetKeyState, VK_CONTROL, VK_MENU, VK_SHIFT};
 use wry::dpi::{PhysicalPosition, PhysicalSize};
 use wry::raw_window_handle::{HandleError, HasWindowHandle, RawWindowHandle, WindowHandle};
-use wry::{NewWindowResponse, PageLoadEvent, Rect, WebContext, WebView, WebViewBuilder, WebViewExtWindows};
+use wry::{NewWindowResponse, PageLoadEvent, Rect, WebContext, WebView, WebViewBuilder, WebViewBuilderExtWindows, WebViewExtWindows};
 
 use super::*;
 
@@ -54,9 +55,10 @@ pub(super) struct BrowserPanel {
     active: Option<u64>,
     next_id: u64,
     context: Rc<RefCell<WebContext>>,
+    recovery_profile: bool,
     parent: Parent,
     creating: bool,
-    error: Option<String>,
+    error: Option<wry::Error>,
     input: Entity<InputState>,
     /// Don't overwrite what's being typed in the address bar.
     editing: bool,
@@ -74,12 +76,20 @@ pub(super) struct BrowserPanel {
     _pump: Task<()>,
 }
 
-fn build_view(parent: Parent, context: &RefCell<WebContext>, tx: Sender<Event>, id: u64, url: &str, bounds: Rect) -> Result<WebView, String> {
+fn webview_error_code(error: &wry::Error) -> Option<windows::core::HRESULT> {
+    match error {
+        wry::Error::WebView2Error(webview2_com::Error::WindowsError(error)) => Some(error.code()),
+        _ => None,
+    }
+}
+
+fn build_view(parent: Parent, context: &RefCell<WebContext>, environment: Option<ICoreWebView2Environment>, tx: Sender<Event>, id: u64, url: &str, bounds: Rect) -> wry::Result<WebView> {
     let (new_tab, title, load, keys) = (tx.clone(), tx.clone(), tx.clone(), tx);
     let mut context = context.borrow_mut();
-    let view = WebViewBuilder::new_with_web_context(&mut context)
+    let mut builder = WebViewBuilder::new_with_web_context(&mut context)
         .with_url(url)
         .with_bounds(bounds)
+        .with_visible(false)
         .with_clipboard(true)
         // Pop-ups and target=_blank links open as new tabs.
         .with_new_window_req_handler(move |url, _| {
@@ -94,9 +104,11 @@ fn build_view(parent: Parent, context: &RefCell<WebContext>, tx: Sender<Event>, 
         })
         .with_on_page_load_handler(move |event, url| {
             let _ = load.send(Event::Load { id, done: matches!(event, PageLoadEvent::Finished), url });
-        })
-        .build_as_child(&parent)
-        .map_err(|e| e.to_string())?;
+        });
+    if let Some(environment) = environment {
+        builder = builder.with_environment(environment);
+    }
+    let view = builder.build_as_child(&parent)?;
     pass_tab_shortcuts(&view, keys);
     Ok(view)
 }
@@ -206,13 +218,19 @@ impl CrewApp {
                 }
             });
             let (tx, rx) = channel();
-            let data = self.paths.data_dir.join("browser-webview2");
+            let recovery_profile = self.config.bool("browserRecoveryProfile");
+            let data = self.paths.data_dir.join(if recovery_profile {
+                "browser-webview2-recovery"
+            } else {
+                "browser-webview2"
+            });
             let width = self.config.f32("browserWidth", 0.);
             self.browser = Some(BrowserPanel {
                 tabs: Vec::new(),
                 active: None,
                 next_id: 1,
                 context: Rc::new(RefCell::new(WebContext::new(Some(data)))),
+                recovery_profile,
                 parent,
                 creating: false,
                 error: None,
@@ -270,6 +288,9 @@ impl CrewApp {
 
     fn browser_switch(&mut self, id: u64, window: &mut Window, cx: &mut Context<Self>) {
         let Some(b) = self.browser.as_mut() else { return };
+        if b.active != Some(id) {
+            b.error = None;
+        }
         b.active = Some(id);
         b.editing = false;
         self.browser_show_url(window, cx);
@@ -556,27 +577,65 @@ impl CrewApp {
             b.page_shown = shown;
             cx.notify();
         }
-        if b.creating || b.error.is_some() {
+        if !visible || b.creating || b.error.is_some() {
             return;
         }
+        let environment = b.tabs.iter().find_map(|tab| tab.view.as_ref().map(|view| view.environment()));
         let Some(tab) = b.tabs.iter_mut().find(|t| Some(t.id) == b.active && t.view.is_none()) else { return };
         tab.loading = true;
         b.creating = true;
         let (id, url, parent, context, tx) = (tab.id, tab.url.clone(), b.parent, b.context.clone(), b.tx.clone());
         let rect = Self::browser_bounds_rect(body, scale);
         cx.spawn(async move |this, cx| {
-            let built = build_view(parent, &context, tx, id, &url, rect);
+            let mut built = build_view(parent, &context, environment.clone(), tx.clone(), id, &url, rect);
+            for delay_ms in [250, 750] {
+                if !built.as_ref().is_err_and(|error| webview_error_code(error) == Some(ERROR_BUSY.to_hresult())) {
+                    break;
+                }
+                cx.background_executor().timer(Duration::from_millis(delay_ms)).await;
+                let still_open = this.update(cx, |app, _| {
+                    app.browser.as_ref().is_some_and(|b| {
+                        Rc::ptr_eq(&b.context, &context) && b.tabs.iter().any(|tab| tab.id == id)
+                    })
+                });
+                if !still_open.unwrap_or(false) {
+                    break;
+                }
+                built = build_view(parent, &context, environment.clone(), tx.clone(), id, &url, rect);
+            }
             let _ = this.update(cx, |app, cx| {
-                let Some(b) = app.browser.as_mut() else { return };
+                let Some(b) = app.browser.as_mut().filter(|b| Rc::ptr_eq(&b.context, &context)) else { return };
                 b.creating = false;
                 b.applied = None;
-                match built {
-                    Ok(view) => {
-                        if let Some(tab) = b.tabs.iter_mut().find(|t| t.id == id) {
+                let mut opened_recovery_profile = false;
+                if let Some(tab) = b.tabs.iter_mut().find(|t| t.id == id) {
+                    match built {
+                        Ok(view) => {
                             tab.view = Some(view);
+                            opened_recovery_profile = b.recovery_profile;
+                        }
+                        Err(why) => {
+                            tab.loading = false;
+                            if b.active == Some(id) {
+                                if environment.is_none() && !b.recovery_profile
+                                    && webview_error_code(&why) == Some(ERROR_BUSY.to_hresult())
+                                {
+                                    // Leave the old profile on disk. Until the new one opens,
+                                    // the saved preference still points to the old profile.
+                                    let data = app.paths.data_dir.join("browser-webview2-recovery");
+                                    b.context = Rc::new(RefCell::new(WebContext::new(Some(data))));
+                                    b.recovery_profile = true;
+                                } else {
+                                    eprintln!("WebView2 initialization failed: {why}");
+                                    b.error = Some(why);
+                                }
+                            }
                         }
                     }
-                    Err(why) => b.error = Some(why),
+                }
+                if opened_recovery_profile && !app.config.bool("browserRecoveryProfile") {
+                    app.save_setting("browserRecoveryProfile", json!(true));
+                    app.notice = Some(t("Browser recovered using a new profile. You may need to sign in to sites again.").into());
                 }
                 cx.notify();
             });
@@ -696,7 +755,13 @@ impl CrewApp {
                                         with_view(app, &|v| drop(v.go_forward()));
                                     }
                                 })))
-                                .child(self.icon_button("br-reload", IconName::RefreshCw).on_click(cx.listener(move |app, _, _, _| with_view(app, &|v| drop(v.reload())))))
+                                .child(self.icon_button("br-reload", IconName::RefreshCw).on_click(cx.listener(move |app, _, _, cx| {
+                                    if app.browser.as_mut().is_some_and(|b| b.error.take().is_some()) {
+                                        cx.notify();
+                                    } else {
+                                        with_view(app, &|v| drop(v.reload()));
+                                    }
+                                })))
                                 .child(div().flex_1().min_w(px(0.)).child(Input::new(&b.input).small()))
                                 .child(self.icon_button("br-external", IconName::ExternalLink).on_click(cx.listener(|app, _, _, cx| {
                                     if let Some(url) = app.browser.as_ref().and_then(|b| b.tabs.iter().find(|t| Some(t.id) == b.active)).map(|t| t.url.clone()) {
@@ -709,20 +774,30 @@ impl CrewApp {
                                 .relative()
                                 .flex_1()
                                 .min_h(px(0.))
+                                .overflow_hidden()
                                 .when(!b.page_shown, |d| d.bg(c.main_bg))
                                 .child(body)
-                                .when_some(b.error.clone(), |d, why| {
+                                .when_some(b.error.as_ref(), |d, why| {
+                                    let code = webview_error_code(why);
+                                    let message = if code == Some(ERROR_BUSY.to_hresult()) {
+                                        t("Microsoft Edge WebView2 is busy. Click Reload to try again.")
+                                    } else {
+                                        t("The browser couldn't start. Click Reload to try again.")
+                                    };
                                     d.child(
                                         div()
                                             .absolute()
                                             .inset_0()
                                             .flex()
+                                            .flex_col()
+                                            .gap(px(6.))
                                             .items_center()
                                             .justify_center()
                                             .p(px(24.))
                                             .text_size(px(13.))
                                             .text_color(c.muted)
-                                            .child(format!("{} {why}", t("The browser couldn't start. It needs the Microsoft Edge WebView2 Runtime."))),
+                                            .child(div().w_full().text_center().child(message))
+                                            .when_some(code, |d, code| d.child(format!("0x{:08X}", code.0 as u32))),
                                     )
                                 }),
                         ),

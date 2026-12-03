@@ -38,22 +38,22 @@ pub struct Palette {
 impl Palette {
     pub fn light() -> Self {
         Self {
-            foreground: 0x1f1f1f,
+            foreground: 0x0f1115,
             background: 0xffffff,
-            cursor: 0x1f1f1f,
+            cursor: 0x0f1115,
             cursor_text: 0xffffff,
-            selection: 0xd9d4cc,
+            selection: 0xc9daf8,
             ansi: LIGHT_ANSI,
         }
     }
 
     pub fn dark() -> Self {
         Self {
-            foreground: 0xe6e3de,
-            background: 0x181818,
-            cursor: 0xe6e3de,
-            cursor_text: 0x181818,
-            selection: 0x44403b,
+            foreground: 0xf9fafb,
+            background: 0x151517,
+            cursor: 0xf9fafb,
+            cursor_text: 0x151517,
+            selection: 0x34415b,
             ansi: DARK_ANSI,
         }
     }
@@ -183,6 +183,14 @@ pub struct Screen {
     pub background: Color24,
 }
 
+fn non_empty_rows(screen: &Screen) -> usize {
+    screen
+        .rows
+        .iter()
+        .filter(|row| row.iter().any(|c| c.ch != ' ' && c.ch != '\0'))
+        .count()
+}
+
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum CursorKind {
     #[default]
@@ -231,6 +239,8 @@ struct Shared {
     /// While a phone shows it: the terminal at the phone's size, and the window's size for after.
     phone: FairMutex<Option<(u16, u16)>>,
     desk: FairMutex<(u16, u16, u16, u16)>,
+    /// Short-lived snapshot held right after a ConPTY resize so mid-clear blank frames don't flash.
+    resize_hold: FairMutex<Option<(std::time::Instant, usize, Screen)>>,
 }
 
 impl Shared {
@@ -366,6 +376,7 @@ impl Terminal {
             tap: FairMutex::new(None),
             phone: FairMutex::new(None),
             desk: FairMutex::new((cols, rows, 8, 16)),
+            resize_hold: FairMutex::new(None),
         });
         let config = Config { scrolling_history: 10_000, ..Config::default() };
         let term = Arc::new(FairMutex::new(Term::new(
@@ -447,6 +458,7 @@ impl Terminal {
             tap: FairMutex::new(None),
             phone: FairMutex::new(None),
             desk: FairMutex::new((cols, rows, 8, 16)),
+            resize_hold: FairMutex::new(None),
         });
         let config = Config { scrolling_history: 10_000, ..Config::default() };
         let term = Arc::new(FairMutex::new(Term::new(config, &Size { cols: cols as usize, rows: rows as usize }, Proxy(shared.clone()))));
@@ -607,6 +619,20 @@ impl Terminal {
                 return;
             }
             *s = (cols, rows, cell_width, cell_height);
+        }
+        let prev = self.snapshot_screen();
+        let prev_rows = non_empty_rows(&prev);
+        if prev_rows >= 2 {
+            *self.shared.resize_hold.lock() = Some((
+                std::time::Instant::now() + std::time::Duration::from_millis(140),
+                prev_rows,
+                prev,
+            ));
+            let shared = self.shared.clone();
+            std::thread::spawn(move || {
+                std::thread::sleep(std::time::Duration::from_millis(150));
+                shared.changed();
+            });
         }
         match &self.backend {
             Backend::Pty { master, .. } => {
@@ -836,6 +862,20 @@ impl Terminal {
     }
 
     pub fn screen(&self) -> Screen {
+        let live = self.snapshot_screen();
+        let mut hold = self.shared.resize_hold.lock();
+        if let Some((deadline, prev_rows, held)) = hold.as_ref() {
+            if std::time::Instant::now() < *deadline {
+                if non_empty_rows(&live) * 2 < *prev_rows {
+                    return held.clone();
+                }
+            }
+            *hold = None;
+        }
+        live
+    }
+
+    fn snapshot_screen(&self) -> Screen {
         let t = self.term.lock();
         let palette = self.shared.palette.lock().clone();
         let rows_n = t.screen_lines();
@@ -1047,7 +1087,7 @@ mod tests {
         let s = t.screen();
         assert_eq!(s.cols, 100);
         assert_eq!(s.rows.len(), 30);
-        assert_eq!(s.background, 0x181818);
+        assert_eq!(s.background, 0x151517);
     }
 
     #[test]

@@ -1,11 +1,13 @@
-//! A session's conversation for phones, read from the transcript file its agent writes: Claude Code's
-//! projects/<dir>/<id>.jsonl, Codex's sessions/…/rollout-*-<id>.jsonl. Each line becomes zero or more
+//! A session's conversation for the chat view and phones, read from the transcript file its agent
+//! writes: Claude Code's projects/<dir>/<id>.jsonl, Codex's sessions/…/rollout-*-<id>.jsonl,
+//! Antigravity's brain/<id>/.system_generated/logs/transcript.jsonl. Each line becomes zero or more
 //! chat items: what you said, what the agent said, and the tools it ran.
 //!
-//! Item: { id, role, text, name?, ref?, error?, images?, ts }, role being one of
+//! Item: { id, role, text, name?, ref?, error?, images?, imageData?, ts }, role being one of
 //!   user, assistant  what was said
 //!   tool             a tool call (name, one-line summary); ref ties it to its result
-//!   result           a tool's output (the start of it), for the call with the same ref
+//!   result           a tool's output (the start of it), for the call with the same ref; without a
+//!                    ref (Antigravity), for the tool call before it
 //!   thinking         a reasoning summary, when the agent writes one
 //!   command, info    a slash command you ran, and notes: its output, an interruption, a compaction
 
@@ -171,6 +173,7 @@ fn from_claude(o: &Value, n: usize) -> Vec<Value> {
         };
         let mut texts = Vec::new();
         let mut images = 0;
+        let mut data = Vec::new();
         for (i, p) in parts.iter().enumerate() {
             match p.get("type").and_then(Value::as_str) {
                 Some("text") => {
@@ -178,7 +181,13 @@ fn from_claude(o: &Value, n: usize) -> Vec<Value> {
                         texts.push(t);
                     }
                 }
-                Some("image") => images += 1,
+                Some("image") => {
+                    images += 1;
+                    let source = p.get("source");
+                    let base64 = source.and_then(|s| s.get("data")).and_then(Value::as_str);
+                    let mime = source.and_then(|s| s.get("media_type")).and_then(Value::as_str).unwrap_or("image/png");
+                    data.extend(base64.map(|b| format!("data:{mime};base64,{b}")));
+                }
                 Some("tool_result") => {
                     let body = p.get("content").map_or(String::new(), result_text);
                     let mut r = item(format!("{n}.r{i}"), ts, "result", preview(&body));
@@ -200,6 +209,9 @@ fn from_claude(o: &Value, n: usize) -> Vec<Value> {
             let mut m = item(n.to_string(), ts, role, text);
             if images > 0 {
                 m.insert("images".into(), json!(images));
+            }
+            if !data.is_empty() {
+                m.insert("imageData".into(), json!(data));
             }
             out.push(Value::Object(m));
         }
@@ -247,13 +259,18 @@ fn from_codex(o: &Value, n: usize) -> Vec<Value> {
                 .filter_map(|c| c.get("text").and_then(Value::as_str).filter(|t| !t.is_empty()))
                 .filter(|t| !re!(r"^\s*(<|# AGENTS\.md instructions)").is_match(t))
                 .collect();
-            let images = content.iter().filter(|c| c.get("type").and_then(Value::as_str) == Some("input_image")).count();
+            let pictures: Vec<&Value> = content.iter().filter(|c| c.get("type").and_then(Value::as_str) == Some("input_image")).collect();
+            let images = pictures.len();
             if texts.is_empty() && images == 0 {
                 return Vec::new();
             }
             let mut m = item(n.to_string(), ts, role, cut(texts.join("\n").trim()));
             if images > 0 {
                 m.insert("images".into(), json!(images));
+                let data: Vec<&str> = pictures.iter().filter_map(|c| c.get("image_url").and_then(Value::as_str)).filter(|u| u.starts_with("data:image/")).collect();
+                if !data.is_empty() {
+                    m.insert("imageData".into(), json!(data));
+                }
             }
             vec![Value::Object(m)]
         }
@@ -288,6 +305,85 @@ fn from_codex(o: &Value, n: usize) -> Vec<Value> {
     }
 }
 
+/// Antigravity's steps: what you asked, the model's turns (its answer, reasoning and the tools it
+/// called), each tool's output, and errors. Its results name no call: they follow it.
+fn from_agy(o: &Value, n: usize) -> Vec<Value> {
+    let ts = o.get("created_at").and_then(Value::as_str).and_then(|t| chrono::DateTime::parse_from_rfc3339(t).ok()).map_or(0, |d| d.timestamp_millis());
+    let text = |k: &str| o.get(k).and_then(Value::as_str).map(str::trim).filter(|t| !t.is_empty());
+    match o.get("type").and_then(Value::as_str).unwrap_or("") {
+        "USER_INPUT" => text("content").map_or_else(Vec::new, |t| {
+            // Extract uploaded image paths from <ADDITIONAL_METADATA> before stripping it.
+            let mut image_paths: Vec<Value> = Vec::new();
+            for cap in re!(r"(?s)<ADDITIONAL_METADATA>(.*?)</ADDITIONAL_METADATA>").captures_iter(t) {
+                for line in cap[1].lines() {
+                    let p = line.trim().trim_start_matches('-').trim();
+                    let lower = p.to_ascii_lowercase();
+                    if (lower.ends_with(".png") || lower.ends_with(".jpg") || lower.ends_with(".jpeg") || lower.ends_with(".gif") || lower.ends_with(".webp") || lower.ends_with(".bmp"))
+                        && (p.contains(":/") || p.contains(":\\") || p.starts_with('/'))
+                    {
+                        image_paths.push(json!(p));
+                    }
+                }
+            }
+            // Strip Antigravity's injected metadata, system notices, and request wrappers.
+            let t = re!(r"(?s)<ADDITIONAL_METADATA>.*?</ADDITIONAL_METADATA>").replace_all(t, "");
+            let t = re!(r"(?s)The following is a <SYSTEM_MESSAGE>.*?</SYSTEM_MESSAGE>").replace_all(&t, "");
+            let t = re!(r"(?s)<SYSTEM_MESSAGE>.*?</SYSTEM_MESSAGE>").replace_all(&t, "");
+            let t = re!(r"(?s)<CONTEXT_SUMMARY>.*?</CONTEXT_SUMMARY>").replace_all(&t, "");
+            let t = re!(r"(?s)</?USER_REQUEST>").replace_all(&t, "");
+            let clean = t.trim();
+            if clean.is_empty() && image_paths.is_empty() {
+                return Vec::new();
+            }
+            let mut m = item(n.to_string(), ts, "user", cut(clean));
+            if !image_paths.is_empty() {
+                m.insert("images".into(), json!(image_paths.len()));
+                m.insert("imagePaths".into(), Value::Array(image_paths));
+            }
+            vec![Value::Object(m)]
+        }),
+        "PLANNER_RESPONSE" => {
+            let mut out = Vec::new();
+            if let Some(t) = text("thinking") {
+                out.push(Value::Object(item(format!("{n}.t"), ts, "thinking", cut(t))));
+            }
+            if let Some(t) = text("content") {
+                out.push(Value::Object(item(format!("{n}.a"), ts, "assistant", cut(t))));
+            }
+            for (i, call) in o.get("tool_calls").and_then(Value::as_array).into_iter().flatten().enumerate() {
+                let args = call.get("args").cloned().unwrap_or(Value::Null);
+                let summary = args.get("toolSummary").and_then(Value::as_str).map(first_line).filter(|s| !s.is_empty()).unwrap_or_else(|| {
+                    let line = args.get("CommandLine").or_else(|| args.get("AbsolutePath")).or_else(|| args.get("TargetFile")).or_else(|| args.get("Query")).and_then(Value::as_str);
+                    line.map_or_else(|| tool_summary(&args), first_line)
+                });
+                let mut m = item(format!("{n}.c{i}"), ts, "tool", summary);
+                m.insert("name".into(), call.get("name").cloned().unwrap_or(Value::Null));
+                out.push(Value::Object(m));
+            }
+            out
+        }
+        "GENERIC" if o.get("source").and_then(Value::as_str) == Some("MODEL") => {
+            text("content").map_or_else(Vec::new, |t| vec![Value::Object(item(n.to_string(), ts, "result", preview(t)))])
+        }
+        "ERROR_MESSAGE" => {
+            let mut m = item(n.to_string(), ts, "info", preview(o.get("error").and_then(Value::as_str).unwrap_or("Error")));
+            m.insert("error".into(), json!(true));
+            vec![Value::Object(m)]
+        }
+        _ => Vec::new(),
+    }
+}
+
+/// Where a session's transcript is, for the agent that runs it: in the user's own folders or a
+/// custom provider's home.
+pub fn file_of(paths: &crate::config::Paths, homes: &[crate::sessions::ProviderHome], id: &str, agent: &str) -> Option<PathBuf> {
+    match agent {
+        "codex" => crate::composer::codex_session_file(paths, homes, id).map(|(file, _, _)| file),
+        "agy" => Some(paths.home.join(".gemini").join("antigravity-cli").join("brain").join(id).join(".system_generated").join("logs").join("transcript.jsonl")).filter(|f| f.exists()),
+        _ => crate::composer::claude_session_file(paths, homes, id),
+    }
+}
+
 /// Lines to items. `first` numbers the lines, so items keep their ids as the file grows.
 pub fn parse(lines: &[&str], agent: &str, first: usize) -> Vec<Value> {
     let mut items = Vec::new();
@@ -296,7 +392,11 @@ pub fn parse(lines: &[&str], agent: &str, first: usize) -> Vec<Value> {
             continue;
         }
         let Ok(o) = serde_json::from_str::<Value>(l) else { continue };
-        items.extend(if agent == "codex" { from_codex(&o, first + i) } else { from_claude(&o, first + i) });
+        items.extend(match agent {
+            "codex" => from_codex(&o, first + i),
+            "agy" => from_agy(&o, first + i),
+            _ => from_claude(&o, first + i),
+        });
     }
     items
 }
@@ -309,11 +409,19 @@ pub struct Follower {
     offset: u64,
     line: usize,
     rest: String,
+    /// Keep the images themselves (as data: URLs). Off for phones: they'd be too much to send.
+    images: bool,
 }
 
 impl Follower {
     pub fn new(file: &Path, agent: &str) -> Self {
-        Self { file: file.to_path_buf(), agent: agent.to_string(), offset: 0, line: 0, rest: String::new() }
+        Self { file: file.to_path_buf(), agent: agent.to_string(), offset: 0, line: 0, rest: String::new(), images: false }
+    }
+
+    /// The same, keeping each message's images as data: URLs in "imageData".
+    pub fn with_images(mut self) -> Self {
+        self.images = true;
+        self
     }
 
     /// The end of the file, read further back until it holds enough messages: in a long session the
@@ -361,8 +469,15 @@ impl Follower {
         let mut lines: Vec<&str> = joined.split('\n').collect();
         // Not finished yet.
         self.rest = lines.pop().unwrap_or("").to_string();
-        let items = parse(&lines, &self.agent, self.line);
+        let mut items = parse(&lines, &self.agent, self.line);
         self.line += lines.len();
+        if !self.images {
+            for i in &mut items {
+                if let Some(m) = i.as_object_mut() {
+                    m.remove("imageData");
+                }
+            }
+        }
         items
     }
 
@@ -380,6 +495,31 @@ impl Follower {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn reads_antigravity_steps() {
+        let lines = [
+            r#"{"step_index":0,"source":"USER_EXPLICIT","type":"USER_INPUT","status":"DONE","created_at":"2026-11-19T16:29:50Z","content":"<USER_REQUEST>\nfix the build\n</USER_REQUEST>"}"#,
+            r#"{"step_index":1,"source":"MODEL","type":"PLANNER_RESPONSE","status":"DONE","created_at":"2026-11-19T16:30:00Z","thinking":"look first","tool_calls":[{"name":"run_command","args":{"CommandLine":"cargo build","toolSummary":"Build it"}}]}"#,
+            r#"{"step_index":2,"source":"MODEL","type":"GENERIC","status":"DONE","created_at":"2026-11-19T16:30:05Z","content":"Finished release"}"#,
+            r#"{"step_index":3,"source":"SYSTEM","type":"SYSTEM_MESSAGE","status":"DONE","created_at":"2026-11-19T16:30:05Z","content":"x"}"#,
+            r#"{"step_index":4,"source":"MODEL","type":"PLANNER_RESPONSE","status":"DONE","created_at":"2026-11-19T16:30:09Z","content":"It builds now."}"#,
+        ];
+        let items = parse(&lines, "agy", 0);
+        let got: Vec<(&str, &str)> = items.iter().map(|i| (i["role"].as_str().unwrap(), i["text"].as_str().unwrap())).collect();
+        assert_eq!(got, [("user", "fix the build"), ("thinking", "look first"), ("tool", "Build it"), ("result", "Finished release"), ("assistant", "It builds now.")]);
+        assert_eq!(items[2]["name"], "run_command");
+
+        // Strips <ADDITIONAL_METADATA> and extracts uploaded image paths into imagePaths.
+        let with_meta = [
+            r#"{"step_index":0,"source":"USER_EXPLICIT","type":"USER_INPUT","status":"DONE","created_at":"2026-12-02T07:03:46Z","content":"<USER_REQUEST>\n看下这张图\n</USER_REQUEST>\n<ADDITIONAL_METADATA>\nThe current local time is: 2026-12-02T15:03:46+08:00.\n\nThe user has uploaded 1 image(s):\n- C:/Users/me/uploaded.jpg\nYou can embed this image in an artifact.\n</ADDITIONAL_METADATA>"}"#,
+        ];
+        let parsed = parse(&with_meta, "agy", 0);
+        assert_eq!(parsed.len(), 1);
+        assert_eq!(parsed[0]["text"], "看下这张图");
+        assert_eq!(parsed[0]["images"], 1);
+        assert_eq!(parsed[0]["imagePaths"], json!(["C:/Users/me/uploaded.jpg"]));
+    }
 
     fn roles(items: &[Value]) -> Vec<String> {
         items.iter().map(|i| i["role"].as_str().unwrap().to_string()).collect()
@@ -410,6 +550,8 @@ mod tests {
         assert_eq!(items[4]["id"], "12.r0");
         assert_eq!(items[5]["text"], "/model opus");
         assert_eq!(items[6]["images"], 1);
+        let with_data = parse(&[r#"{"type":"user","message":{"content":[{"type":"image","source":{"type":"base64","media_type":"image/jpeg","data":"QUJD"}},{"type":"text","text":"see"}]}}"#], "claude", 0);
+        assert_eq!(with_data[0]["imageData"], json!(["data:image/jpeg;base64,QUJD"]));
         assert_eq!(items[7]["text"], "Conversation compacted");
     }
 

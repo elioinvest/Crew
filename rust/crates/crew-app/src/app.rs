@@ -46,18 +46,23 @@ mod git_pickers;
 mod git_view;
 mod hosts_panel;
 mod overlays;
+mod chat_view;
+mod harness_chat;
+mod subagents;
+mod team_panel;
 mod phone;
 mod session_menus;
 mod settings_page;
 mod term_links;
+mod tool_pages;
 mod usage_page;
 
 /// The pane showing an opened file, among the panes' session keys.
 const FILE_KEY: u64 = u64::MAX;
 const UI_FONT: &str = "Segoe UI";
 /// How far sessions sit in from their agent group.
-const SIDEBAR_WIDTH: f32 = 300.;
-const SIDEBAR_MIN: f32 = 200.;
+const SIDEBAR_WIDTH: f32 = 350.;
+const SIDEBAR_MIN: f32 = 240.;
 const SIDEBAR_MAX: f32 = 560.;
 const RESCAN: Duration = Duration::from_secs(3);
 const VERSION: &str = env!("CARGO_PKG_VERSION");
@@ -73,11 +78,16 @@ const TOKENS_EVERY: Duration = Duration::from_secs(5 * 60);
 struct OpenSession {
     key: u64,
     id: String,
+    /// The id it was started with, which its sub-agents name as their caller: Codex and
+    /// Antigravity sessions take on their own id once the conversation is written.
+    launch_id: String,
     agent: String,
     cwd: PathBuf,
     title: Option<String>,
     view: Entity<TerminalView>,
     started: SystemTime,
+    /// Its chat view: the transcript as read so far, and whether it's shown as the terminal instead.
+    chat: chat_view::ChatState,
     /// Whether a transcript exists yet: a session that does is resumed rather than started again.
     on_disk: bool,
     exited: bool,
@@ -92,6 +102,9 @@ struct OpenSession {
     attachments: Vec<attachments::Attachment>,
     /// The images each message from this box carried, for "[Image #N]" before it's in the transcript.
     sent_images: Vec<Vec<PathBuf>>,
+    /// When this interactive PTY was spawned as a cross-CLI sub-agent, its run ID and parent session ID.
+    child_run_id: Option<String>,
+    child_parent_id: Option<String>,
 }
 
 fn open_key_of(open: Option<&OpenSession>) -> Option<u64> {
@@ -112,6 +125,22 @@ pub struct CrewApp {
     config: Config,
     projects: Vec<Project>,
     search: Entity<InputState>,
+    search_open: bool,
+    show_archived: bool,
+    hosts_open: bool,
+    schedules: Vec<crew_core::schedules::ScheduledTask>,
+    schedule_draft: Option<tool_pages::ScheduleDraft>,
+    native_subagents: Vec<crew_core::NativeSubagent>,
+    viewing_subagent: Option<subagents::SubagentView>,
+    subagent_tree_open: HashSet<String>,
+    team_popover: Option<team_panel::TeamPopover>,
+    /// Sub-agent runs whose results have gone to their session.
+    delivered_runs: HashSet<String>,
+    /// Antigravity's models with their efforts, for the Sub-agents settings.
+    agy_model_ids: Option<Vec<(String, String)>>,
+    agy_model_ids_loading: bool,
+    /// Earlier sessions offered after @ in the prompt box, by `@<title>`: the title and transcript.
+    session_refs: HashMap<String, (String, PathBuf)>,
     composer: Entity<TextareaState>,
     open: Vec<OpenSession>,
     next_key: u64,
@@ -160,6 +189,16 @@ pub struct CrewApp {
     run_result: Option<agents_panel::RunResult>,
     run_clock: bool,
     settings: Option<settings_page::SettingsPage>,
+    tool_page: Option<tool_pages::ToolPage>,
+    /// Custom model sessions: DeepSeek Harness, running and shown once its page is first opened.
+    /// Open custom model sessions: Crew's own chat for DeepSeek Harness's agent.
+    harness_chats: Vec<harness_chat::HarnessChat>,
+    /// Reads what their runtimes send.
+    harness_pump: Option<gpui::Task<()>>,
+    harness_installing: bool,
+    harness_refreshing: bool,
+    /// Its sessions, as its page last reported them, for the sidebar.
+    harness_sessions: Vec<crew_core::harness::HarnessSession>,
     provider_editor: Option<settings_page::ProviderEditor>,
     usage_page: Option<usage_page::UsagePage>,
     price_editor: Option<usage_page::PriceEditor>,
@@ -381,6 +420,8 @@ impl CrewApp {
             for o in &app.open {
                 o.view.read(cx).term.kill_tree();
             }
+            // Harness, and the workers it started.
+            app.harness_chats.clear();
             stopping.shutdown();
             async {}
         })
@@ -404,11 +445,25 @@ impl CrewApp {
                 .update(cx, |app, _| app.should_close(window))
                 .unwrap_or(true)
         });
+        let schedules = crew_core::schedules::load_all(&paths);
         let mut app = Self {
             paths,
             config,
             projects: Vec::new(),
             search,
+            search_open: false,
+            show_archived: false,
+            hosts_open: false,
+            schedules,
+            schedule_draft: None,
+            native_subagents: Vec::new(),
+            viewing_subagent: None,
+            subagent_tree_open: HashSet::new(),
+            team_popover: None,
+            delivered_runs: HashSet::new(),
+            agy_model_ids: None,
+            agy_model_ids_loading: false,
+            session_refs: HashMap::new(),
             composer,
             open: Vec::new(),
             next_key: 1,
@@ -460,6 +515,12 @@ impl CrewApp {
             run_result: None,
             run_clock: false,
             settings: None,
+            tool_page: None,
+            harness_chats: Vec::new(),
+            harness_pump: None,
+            harness_installing: false,
+            harness_refreshing: false,
+            harness_sessions: Vec::new(),
             provider_editor: None,
             usage_page: None,
             price_editor: None,
@@ -573,6 +634,16 @@ impl CrewApp {
         app.rescan(cx);
         app.offer_ego_setup(cx);
         app.refresh_usage(false, window, cx);
+        // At Low integrity Crew can't write to the user's folders: say why, and how to fix it.
+        if let Some(folder) = crate::integrity::low_integrity_folder() {
+            let shown = folder.to_string_lossy().to_string();
+            app.notice = Some(if crate::i18n::zh() {
+                format!("Crew 正以低完整性级别运行，很多位置无法写入。原因：{shown} 带有低完整性标签。修复：以管理员身份运行 icacls \"{shown}\" /setintegritylevel (OI)(CI)H，然后重新打开 Crew。")
+            } else {
+                format!("Crew is running at Low integrity, so it can't write to many places: {shown} has a Low integrity label. Fix: run icacls \"{shown}\" /setintegritylevel (OI)(CI)H as administrator, then reopen Crew.")
+            }.into());
+        }
+        app.start_chat_clock(window, cx);
         cx.spawn_in(window, async move |this, cx| {
             loop {
                 cx.background_executor().timer(USAGE_TICK).await;
@@ -589,7 +660,10 @@ impl CrewApp {
         cx.spawn(async move |this, cx| {
             loop {
                 cx.background_executor().timer(RESCAN).await;
-                if this.update(cx, |app, cx| app.rescan(cx)).is_err() {
+                if this.update(cx, |app, cx| {
+                    app.rescan(cx);
+                    app.tick_schedules(cx);
+                }).is_err() {
                     break;
                 }
             }
@@ -618,6 +692,8 @@ impl CrewApp {
             Event::Prompt(p) => self.on_prompt(p, window, cx),
             Event::PromptCancelled(id) => self.on_prompt_cancelled(id, window, cx),
             Event::Run(run) => self.on_run(run, cx),
+            Event::SpawnPtyRun(req) => self.on_spawn_pty_run(req, window, cx),
+            Event::TeamMessage(msg) => self.on_team_message(msg, cx),
             Event::Activity(_) => cx.notify(),
             Event::RemoteChanged => self.refresh_phone(cx),
             Event::RemoteOpen(open) => self.on_remote_open(open, window, cx),
@@ -640,9 +716,12 @@ impl CrewApp {
         let mut config = self.config.clone();
         let scan = cx.background_spawn(async move {
             let homes = providers::homes(&paths);
-            let (list, order_changed) = scan_projects(&paths, &mut config, &homes);
+            let (mut list, order_changed) = scan_projects(&paths, &mut config, &homes);
+            let harness_sessions = crew_core::harness::scan_sessions(&paths);
+            let native_subagents = crew_core::scan_native_subagents(&paths, &homes);
+            crew_core::harness::merge_into(&mut list, &harness_sessions);
             (
-                list,
+                (list, harness_sessions, native_subagents),
                 order_changed.then(|| config.list("projectOrder")),
                 hosts::list(&paths),
                 roster::list(&paths),
@@ -650,7 +729,7 @@ impl CrewApp {
             )
         });
         cx.spawn(async move |this, cx| {
-            let (list, order, hosts, roster, provider_list) = scan.await;
+            let ((list, harness_sessions, native_subagents), order, hosts, roster, provider_list) = scan.await;
             let _ = this.update(cx, |app, cx| {
                 if app.hosts != hosts || app.roster != roster || app.providers != provider_list {
                     if app.providers != provider_list {
@@ -670,8 +749,12 @@ impl CrewApp {
                     app.save_setting("projectOrder", json!(order));
                 }
                 app.refresh_branch(cx);
-                if app.projects != list {
+                app.harness_sessions = harness_sessions;
+                let children_changed = app.native_subagents != native_subagents;
+                app.native_subagents = native_subagents;
+                if app.projects != list || children_changed {
                     app.projects = list;
+                    app.sync_harness_cards();
                     app.match_open_sessions();
                     cx.notify();
                 }
@@ -854,13 +937,14 @@ impl CrewApp {
             .filter(|o| o.on_disk)
             .map(|o| o.id.clone())
             .collect();
+        let mut rebound_children: Vec<(String, String, String)> = Vec::new();
         for o in &mut self.open {
             if let Some(s) = sessions.iter().find(|s| s.id == o.id && s.agent == o.agent) {
                 o.on_disk = true;
                 o.title = s.title.clone();
                 continue;
             }
-            if (o.agent != "codex" && o.agent != "agy") || o.on_disk {
+            if (o.agent != "codex" && o.agent != "agy" && o.agent != "claude") || o.on_disk {
                 continue;
             }
             let found = sessions.iter().find(|s| {
@@ -880,11 +964,19 @@ impl CrewApp {
             if let Some(s) = found {
                 providers::rebind(&self.paths, &o.id, &s.id);
                 self.service.remote_session_changed(&o.id, &s.id);
+                let child_meta = o.child_run_id.clone().zip(o.child_parent_id.clone());
                 o.id = s.id.clone();
                 o.title = s.title.clone();
                 o.on_disk = true;
                 claimed.push(s.id.clone());
+                if let Some((run_id, parent_id)) = child_meta {
+                    self.service.set_run_session(&run_id, s.id.clone());
+                    rebound_children.push((o.agent.clone(), s.id.clone(), parent_id));
+                }
             }
+        }
+        for (agent, id, parent_id) in rebound_children {
+            self.record_child_session(&agent, &id, &parent_id);
         }
     }
 
@@ -1000,6 +1092,77 @@ impl CrewApp {
         }
     }
 
+    /// Forks a Claude (`--resume <id> --fork-session`) or Codex (`codex fork <id>`) session into a
+    /// new terminal pane. The new session ID is matched once its file appears on disk.
+    pub(super) fn fork_pty_session(
+        &mut self,
+        session: &Session,
+        project: &Path,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.notice = None;
+        let agent = session.agent.as_str();
+        let cwd = session.cwd.clone().unwrap_or_else(|| project.to_path_buf());
+        let bound = providers::binding(&self.paths, &session.id);
+        let provider = bound.as_ref().map(|b| b.provider.clone()).or_else(|| session.provider.clone());
+        let (model, effort) = (
+            bound.as_ref().and_then(|b| b.model.clone()),
+            bound.as_ref().and_then(|b| b.effort.clone()),
+        );
+        let new_id = uuid::Uuid::new_v4().to_string();
+        if let Some(pid) = &provider {
+            providers::bind(
+                &self.paths,
+                &new_id,
+                &providers::Binding {
+                    provider: pid.clone(),
+                    model: model.clone(),
+                    effort: effort.clone(),
+                },
+            );
+        }
+        let run = provider
+            .as_deref()
+            .and_then(|pid| providers::launch(&self.paths, pid, model.as_deref(), effort.as_deref()))
+            .filter(|r| r.cli == agent);
+        let pre: &[String] = run.as_ref().map_or(&[], |r| r.args.as_slice());
+        let argv = agents::agent_argv_fork(&self.config, &self.paths, agent, &session.id, pre);
+        let launch = agents::shell_command(&argv);
+        if agent == "codex" {
+            self.service.write_codex_rules();
+        }
+        let mut session_env = self.service.session_env(env::clean_env(), &new_id, agent);
+        if let Some(r) = &run {
+            providers::apply_env(&mut session_env, &r.env);
+        }
+        let mut environment: Vec<(String, String)> = session_env.into_iter().collect();
+        environment.extend(launch.env);
+        let command = Command {
+            program: launch.program,
+            args: launch.args,
+            cwd: Some(agents::work_dir(Some(&cwd), &self.paths)),
+            env: environment,
+            replace_env: true,
+        };
+        let term = match Terminal::spawn(&command, 80, 24, self.palette.clone()) {
+            Ok(t) => t,
+            Err(e) => {
+                self.notice = Some(format!("Couldn't fork {agent}: {e}").into());
+                cx.notify();
+                return;
+            }
+        };
+        let title = session.title.as_ref().map(|s| format!("{s} (Fork)"));
+        let key = self.attach(agent, new_id, cwd, title, false, Arc::new(term), window, cx);
+        if let Some(o) = self.open.iter_mut().find(|o| o.key == key) {
+            o.provider = provider;
+            o.chips.provider_model = model;
+            o.chips.provider_effort = effort;
+            o.worktree = session.worktree.clone();
+        }
+    }
+
     /// Gives a running terminal a pane; returns its key.
     #[allow(clippy::too_many_arguments)]
     fn attach(
@@ -1061,8 +1224,11 @@ impl CrewApp {
         })
         .detach();
         let worktree = worktrees::Registry::load(&self.paths).session_worktree(&cwd);
+        let chat = chat_view::ChatState::new(!self.chat_by_default());
         self.open.push(OpenSession {
             key,
+            chat,
+            launch_id: id.clone(),
             id,
             agent: agent.to_string(),
             cwd,
@@ -1073,6 +1239,8 @@ impl CrewApp {
             exited: false,
             busy: false,
             sent_images: Vec::new(),
+            child_run_id: None,
+            child_parent_id: None,
             provider: None,
             draft: String::new(),
             worktree,
@@ -1084,6 +1252,8 @@ impl CrewApp {
     }
 
     fn show(&mut self, key: u64, window: &mut Window, cx: &mut Context<Self>) {
+        self.tool_page = None;
+        self.viewing_subagent = None;
         let previous = self.layout.focused_session();
         self.layout.show(key);
         self.focus_changed(previous, window, cx);
@@ -1164,6 +1334,12 @@ impl CrewApp {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        // Custom model sessions are Harness's: its own page shows them.
+        if session.agent == crew_core::harness::AGENT {
+            let cwd = session.cwd.clone().unwrap_or_else(|| project.to_path_buf());
+            self.open_harness_session(&session.id, cwd, window, cx);
+            return;
+        }
         if let Some(key) = self
             .open
             .iter()
@@ -1257,13 +1433,17 @@ impl CrewApp {
                 })
             })
             .collect();
-        for (i, p) in self.providers.iter().enumerate() {
-            let (folder, id, cli) = (folder.to_path_buf(), p.id.clone(), p.cli());
-            let item = overlays::entry(label(&p.name), move |app, window, cx| {
-                app.start_new_with(cli, folder.clone(), Some(id.clone()), None, window, cx)
-            });
-            items.push(if i == 0 { item.separated() } else { item });
-        }
+        // Custom models run on DeepSeek Harness: its own app, where sessions start.
+        items.push(
+            overlays::entry(
+                if zh { "新建自定义模型会话".to_string() } else { "New custom model session".to_string() },
+                {
+                    let folder = folder.to_path_buf();
+                    move |app, window, cx| app.new_harness_session(folder.clone(), window, cx)
+                },
+            )
+            .separated(),
+        );
         items
     }
 
@@ -1289,18 +1469,61 @@ impl CrewApp {
     }
 
     fn close_session(&mut self, key: u64, window: &mut Window, cx: &mut Context<Self>) {
-        let Some(i) = self.open.iter().position(|o| o.key == key) else {
-            return;
-        };
-        self.open.remove(i).view.read(cx).term.kill();
-        self.layout.forget(key);
-        // The pane goes on to a session that's running but not showing, if there is one.
+        let mut closed_parent_ids: Vec<String> = Vec::new();
+        if self.is_harness_key(key) {
+            if let Some(c) = self.harness_chats.iter().find(|c| c.key == key) {
+                if !c.id.is_empty() {
+                    closed_parent_ids.push(c.id.clone());
+                }
+            }
+            self.close_harness_chat(key, cx);
+        } else {
+            let Some(i) = self.open.iter().position(|o| o.key == key) else {
+                return;
+            };
+            let removed = self.open.remove(i);
+            closed_parent_ids.push(removed.id.clone());
+            if !removed.launch_id.is_empty() && removed.launch_id != removed.id {
+                closed_parent_ids.push(removed.launch_id.clone());
+            }
+            removed.view.read(cx).term.kill();
+            self.layout.forget(key);
+        }
+        // Cascade-close any interactive child PTY sessions owned by this parent session.
+        if !closed_parent_ids.is_empty() {
+            let child_keys: Vec<(u64, Option<String>)> = self
+                .open
+                .iter()
+                .filter(|o| {
+                    o.child_parent_id
+                        .as_deref()
+                        .is_some_and(|p| closed_parent_ids.iter().any(|id| id == p))
+                })
+                .map(|o| (o.key, o.child_run_id.clone()))
+                .collect();
+            for (ckey, rid) in child_keys {
+                if let Some(rid) = rid {
+                    self.service.stop_run(&rid);
+                }
+                if let Some(ci) = self.open.iter().position(|o| o.key == ckey) {
+                    self.open.remove(ci).view.read(cx).term.kill();
+                    self.layout.forget(ckey);
+                }
+            }
+            if matches!(
+                self.viewing_subagent.as_ref(),
+                Some(subagents::SubagentView::Native { sub, .. }) if closed_parent_ids.iter().any(|id| id == &sub.parent_id)
+            ) {
+                self.viewing_subagent = None;
+            }
+        }
+        // The pane goes on to a top-level session that's running but not showing, if there is one.
         if self.layout.focused_session().is_none() {
             let waiting = self
                 .open
                 .iter()
                 .rev()
-                .find(|o| self.layout.leaf_of(o.key).is_none())
+                .find(|o| o.child_parent_id.is_none() && self.layout.leaf_of(o.key).is_none())
                 .map(|o| o.key);
             if let Some(next) = waiting {
                 self.show(next, window, cx);
@@ -1397,10 +1620,13 @@ impl CrewApp {
             term.write(b"\r"); // confirm a prompt shown in the terminal
             return;
         }
+        // In the chat, what you sent shows first; the terminal gets it after.
+        self.show_sent(active_key, &text, Vec::new());
         self.composer
             .update(cx, |c, cx| c.set_value("", window, cx));
         let key = active_key;
         let body = self.with_skills(key, &body);
+        let body = self.expand_session_refs(&body);
         let body = agents_panel::with_agent_note(&body, &self.roster).replace('\n', "\r");
         term.write(format!("\x1b[200~{body}\x1b[201~").as_bytes());
         let wait = if body.chars().count() > 200 { 700 } else { 150 };
@@ -1459,7 +1685,7 @@ impl CrewApp {
     /// Before anything else sees the key, or a terminal would turn it into a control character.
     fn window_key(&mut self, event: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
         let k = &event.keystroke;
-        if k.modifiers.control && k.key == "s" && self.layout.focused_session() == Some(FILE_KEY) {
+        if self.tool_page.is_none() && k.modifiers.control && k.key == "s" && self.layout.focused_session() == Some(FILE_KEY) {
             self.save_file(cx);
             cx.stop_propagation();
             return;
@@ -1467,6 +1693,19 @@ impl CrewApp {
         if k.modifiers.control
             && !k.modifiers.alt
             && self.browser_key(&k.key, k.modifiers.shift, window, cx)
+        {
+            cx.stop_propagation();
+            return;
+        }
+        if k.key == "v"
+            && k.modifiers.control
+            && !k.modifiers.alt
+            && !k.modifiers.platform
+            && self.tool_page.is_none()
+            && self.active().is_some_and(|o| {
+                gpui::Focusable::focus_handle(o.view.read(cx), cx).is_focused(window)
+            })
+            && self.paste_attachments(window, cx)
         {
             cx.stop_propagation();
             return;
@@ -1480,12 +1719,42 @@ impl CrewApp {
             cx.stop_propagation();
             return;
         }
+        let was_tool_page = self.tool_page.is_some();
         if k.key == "escape" && self.close_top_overlay() {
+            if was_tool_page && self.tool_page.is_none() {
+                self.leave_tool_page(window, cx);
+            }
             cx.stop_propagation();
             cx.notify();
             return;
         }
-        if k.modifiers.control && !k.modifiers.alt && (k.key == "\\" || k.key == "|") {
+        if self.tool_page.is_none()
+            && k.modifiers.control
+            && k.modifiers.alt
+            && !k.modifiers.shift
+            && !k.modifiers.platform
+        {
+            if k.key == "g" && self.rename_focused_session(window, cx) {
+                cx.stop_propagation();
+                return;
+            }
+            if k.key == "f" && self.fork_focused_session(window, cx) {
+                cx.stop_propagation();
+                return;
+            }
+        }
+        if self.tool_page.is_none()
+            && k.modifiers.control
+            && k.modifiers.shift
+            && !k.modifiers.alt
+            && !k.modifiers.platform
+            && k.key.eq_ignore_ascii_case("a")
+            && self.archive_focused_session(window, cx)
+        {
+            cx.stop_propagation();
+            return;
+        }
+        if self.tool_page.is_none() && k.modifiers.control && !k.modifiers.alt && (k.key == "\\" || k.key == "|") {
             self.split(
                 if k.modifiers.shift {
                     Dir::Column
@@ -1503,6 +1772,7 @@ impl CrewApp {
     fn close_top_overlay(&mut self) -> bool {
         if self.image_view.take().is_some()
             || self.menu.take().is_some()
+            || self.team_popover.take().is_some()
             || self.dialog.take().is_some()
             || self.pending_after_save.take().is_some()
             || self.form.take().is_some()
@@ -1521,6 +1791,7 @@ impl CrewApp {
             || self.host_editor.take().is_some()
             || self.settings.take().is_some()
             || self.usage_page.take().is_some()
+            || self.tool_page.take().is_some()
     }
 
     /// They share the right side.
@@ -1765,7 +2036,7 @@ impl CrewApp {
         let (path, color) = if agent == "codex" {
             (assets::OPENAI, c.text)
         } else {
-            (assets::CLAUDE, c.accent)
+            (assets::CLAUDE, c.claude)
         };
         div()
             .flex()
@@ -1776,7 +2047,7 @@ impl CrewApp {
     }
 
     /// Its image, its emoji, or its first letter on a colour of its own.
-    fn provider_icon(&self, p: &Provider) -> AnyElement {
+    pub(super) fn provider_icon(&self, p: &Provider) -> AnyElement {
         let base = div()
             .flex()
             .flex_none()
@@ -1821,7 +2092,7 @@ impl CrewApp {
         id: impl Into<gpui::ElementId>,
         icon: impl Into<Icon>,
     ) -> gpui::Stateful<gpui::Div> {
-        self.row_button(id, icon).occlude()
+        self.row_button(id, icon).flex_none().occlude()
     }
 
     /// A button a row shows while hovered. It mustn't block the mouse: the row would count as no
@@ -1860,6 +2131,11 @@ impl CrewApp {
         let elsewhere = self.live_elsewhere.get(&session.id).copied();
         let running = open.is_some_and(|o| !o.exited) || (open.is_none() && elsewhere.is_some());
         let working = running && open.map_or(elsewhere == Some(true), |o| o.busy);
+        let harness_state = (session.agent == crew_core::harness::AGENT).then(|| self.harness_card_state(&session.id));
+        let (is_active, running, working) = match harness_state {
+            Some((active, busy)) => (active, busy, busy),
+            None => (is_active, running, working),
+        };
         if let Some(row) = self.render_rename_row(&session.id) {
             return row;
         }
@@ -1895,7 +2171,12 @@ impl CrewApp {
             .open
             .iter()
             .find(|o| o.id == session.id && o.agent == session.agent)
-            .map(|o| o.key);
+            .map(|o| o.key)
+            .or_else(|| (session.agent == crew_core::harness::AGENT).then(|| self.harness_chat_key(&session.id)).flatten());
+        let pinned = self.is_session_pinned(&session.agent, &session.id);
+        let archived = self.is_session_archived(&session.agent, &session.id);
+        let (pin_agent, pin_id) = (session.agent.clone(), session.id.clone());
+        let (arch_agent, arch_id) = (session.agent.clone(), session.id.clone());
         let project = project.to_path_buf();
         let row = div().id(SharedString::from(format!(
             "session-{}-{}",
@@ -1936,7 +2217,7 @@ impl CrewApp {
             .when(!is_active && menu_open, |d| d.bg(c.hover))
             .group(row_group.clone())
             .on_click(cx.listener(move |app, e: &gpui::ClickEvent, window, cx| {
-                if e.click_count() == 2 && !s.file.as_os_str().is_empty() {
+                if e.click_count() == 2 && !app.is_session_pending(&s) {
                     app.start_rename(&s, window, cx);
                 } else {
                     app.open_session(&s, &project, window, cx);
@@ -1980,6 +2261,16 @@ impl CrewApp {
                     )
                     .children(tree)
                     .child(div().flex_1())
+                    .when(pinned, |d| {
+                        d.child(
+                            div()
+                                .flex_none()
+                                .text_color(c.accent)
+                                .when(menu_open, |d| d.invisible())
+                                .group_hover(row_group.clone(), |s| s.invisible())
+                                .child(Icon::empty().path(assets::PIN).size(px(12.))),
+                        )
+                    })
                     .when(session.mtime > 0., |d| {
                         d.child(
                             div()
@@ -1999,6 +2290,7 @@ impl CrewApp {
                             .right_0()
                             .flex()
                             .items_center()
+                            .gap(px(1.))
                             .opacity(if menu_open { 1. } else { 0. })
                             .group_hover(row_group.clone(), |s| s.opacity(1.))
                             .when_some(open_key, |d, key| {
@@ -2033,7 +2325,36 @@ impl CrewApp {
                                         );
                                     },
                                 )),
-                            ),
+                            )
+                            .child(
+                                self.row_button(
+                                    SharedString::from(format!("session-archive-{}", session.id)),
+                                    Icon::empty().path(if archived { assets::ARCHIVE_RESTORE } else { assets::ARCHIVE }),
+                                )
+                                .p(px(2.))
+                                .on_click(cx.listener(
+                                    move |app, _, window, cx| {
+                                        cx.stop_propagation();
+                                        app.toggle_archive_session(&arch_agent, &arch_id, window, cx);
+                                    },
+                                )),
+                            )
+                            .when(!archived, |d| {
+                                d.child(
+                                    self.row_button(
+                                        SharedString::from(format!("session-pin-{}", session.id)),
+                                        Icon::empty().path(if pinned { assets::PIN_OFF } else { assets::PIN }),
+                                    )
+                                    .p(px(2.))
+                                    .when(pinned, |b| b.text_color(c.accent))
+                                    .on_click(cx.listener(
+                                        move |app, _, _, cx| {
+                                            cx.stop_propagation();
+                                            app.toggle_pin_session(&pin_agent, &pin_id, cx);
+                                        },
+                                    )),
+                                )
+                            }),
                     ),
             )
             .child(
@@ -2047,9 +2368,10 @@ impl CrewApp {
             .into_any_element()
     }
 
-    /// A project's sessions in the order the user dragged them into. Ones not placed yet (new ones)
-    /// come first, newest first.
+    /// A project's sessions: pinned ones first (in pinned order), then the order the user dragged
+    /// them into, with unplaced newer ones first.
     fn ordered_sessions<'a>(&self, sessions: Vec<&'a Session>, project_key: &str) -> Vec<&'a Session> {
+        let pinned_keys = self.config.list("pinnedSessions");
         let saved: Vec<String> = self
             .config
             .raw()
@@ -2057,15 +2379,20 @@ impl CrewApp {
             .and_then(|o| o.get(project_key))
             .and_then(Value::as_array)
             .map_or(Vec::new(), |a| a.iter().filter_map(|v| v.as_str().map(String::from)).collect());
-        let (mut placed, mut unplaced): (Vec<&Session>, Vec<&Session>) = sessions.into_iter().partition(|s| saved.contains(&s.id));
+        let (mut pinned, rest): (Vec<&Session>, Vec<&Session>) = sessions
+            .into_iter()
+            .partition(|s| pinned_keys.contains(&Self::session_key(&s.agent, &s.id)));
+        pinned.sort_by_key(|s| pinned_keys.iter().position(|k| *k == Self::session_key(&s.agent, &s.id)));
+        let (mut placed, mut unplaced): (Vec<&Session>, Vec<&Session>) = rest.into_iter().partition(|s| saved.contains(&s.id));
         placed.sort_by_key(|s| saved.iter().position(|id| *id == s.id));
         // Sessions that haven't been written yet (mtime 0) are the newest.
         unplaced.sort_by(|a, b| {
             let at = |s: &Session| if s.mtime == 0. { f64::MAX } else { s.mtime };
             at(b).total_cmp(&at(a))
         });
-        unplaced.extend(placed);
-        unplaced
+        pinned.extend(unplaced);
+        pinned.extend(placed);
+        pinned
     }
 
     /// One project's sessions, one row each, with "show more" past [`SESSIONS_SHOWN`].
@@ -2082,7 +2409,11 @@ impl CrewApp {
         let total = sessions.len();
         let more_key = project_key.to_string();
         let limit = if searching || self.show_all.contains(&more_key) { usize::MAX } else { SESSIONS_SHOWN };
-        let mut rows: Vec<AnyElement> = sessions.iter().take(limit).map(|s| self.render_session(s, project, cx)).collect();
+        let mut rows: Vec<AnyElement> = Vec::new();
+        for s in sessions.iter().take(limit) {
+            rows.push(self.render_session(s, project, cx));
+            rows.extend(self.render_subagent_tree_rows(s, cx));
+        }
         if total > limit {
             let label = show_more(total - limit);
             rows.push(
@@ -2110,6 +2441,9 @@ impl CrewApp {
     fn session_agent(&self, session: &Session) -> (AnyElement, String) {
         if let Some(p) = session.provider.as_ref().and_then(|id| self.providers.iter().find(|p| p.id == *id)) {
             return (self.provider_icon(p), p.name.clone());
+        }
+        if session.agent == crew_core::harness::AGENT {
+            return (Icon::new(IconName::Bot).size(px(15.)).text_color(self.colors.accent).into_any_element(), t("Custom model").to_string());
         }
         let name = match session.agent.as_str() {
             "codex" => "Codex",
@@ -2334,38 +2668,43 @@ impl CrewApp {
         };
         let name_matches = query.is_empty() || project.name.to_lowercase().contains(query);
         // A new session has no file until its first prompt, but it still needs a row to come back to.
-        let pending: Vec<Session> = self
-            .open
-            .iter()
-            .filter(|o| {
-                !o.on_disk
-                    && name_matches
-                    && folder_text(o.worktree.as_ref().map_or(&o.cwd, |w| &w.main))
-                        == folder_text(&project.path)
-            })
-            .map(|o| Session {
-                id: o.id.clone(),
-                agent: o.agent.clone(),
-                file: PathBuf::new(),
-                cwd: Some(o.cwd.clone()),
-                branch: None,
-                title: Some(t("New session").into()),
-                mtime: 0.,
-                size: 0,
-                provider: o.provider.clone(),
-                worktree: o.worktree.clone(),
-            })
-            .collect();
+        let pending: Vec<Session> = if self.show_archived {
+            Vec::new()
+        } else {
+            self.open
+                .iter()
+                .filter(|o| {
+                    !o.on_disk
+                        && name_matches
+                        && o.child_parent_id.is_none()
+                        && !self.is_session_archived(&o.agent, &o.id)
+                        && !self.is_child_session(&o.agent, &o.id)
+                        && folder_text(o.worktree.as_ref().map_or(&o.cwd, |w| &w.main))
+                            == folder_text(&project.path)
+                })
+                .map(|o| Session {
+                    id: o.id.clone(),
+                    agent: o.agent.clone(),
+                    file: PathBuf::new(),
+                    cwd: Some(o.cwd.clone()),
+                    branch: None,
+                    title: Some(t("New session").into()),
+                    mtime: 0.,
+                    size: 0,
+                    provider: o.provider.clone(),
+                    worktree: o.worktree.clone(),
+                })
+                .collect()
+        };
         let sessions: Vec<&Session> = pending
             .iter()
-            .chain(
-                project
-                    .sessions
-                    .iter()
-                    .filter(|s| name_matches || matches(s)),
-            )
+            .chain(project.sessions.iter().filter(|s| {
+                !self.is_child_session(&s.agent, &s.id)
+                    && self.is_session_archived(&s.agent, &s.id) == self.show_archived
+                    && (name_matches || matches(s))
+            }))
             .collect();
-        if !name_matches && sessions.is_empty() {
+        if (self.show_archived || !name_matches) && sessions.is_empty() {
             return None;
         }
         let key = project.path.to_string_lossy().to_string();
@@ -2534,45 +2873,83 @@ impl CrewApp {
                             .child(format!("v{VERSION}")),
                     ),
             )
+            .child(self.render_tool_navigation(cx))
+            // "Workspace" and its tools; the search box opens from its icon and stays while it has text.
             .child(
                 div()
                     .flex()
                     .items_center()
                     .flex_none()
                     .gap(px(2.))
-                    .pb(px(8.))
-                    .child(
-                        div().flex_1().min_w(px(0.)).child(
-                            Input::new(&self.search).appearance(false).small().prefix(
+                    .h(px(34.))
+                    .pl(px(10.))
+                    .map(|d| {
+                        if self.search_open || !query.is_empty() {
+                            d.child(
+                                div().flex_1().min_w(px(0.)).child(
+                                    Input::new(&self.search).appearance(false).small().prefix(
+                                        div()
+                                            .text_color(c.muted)
+                                            .child(Icon::new(IconName::Search).size(px(15.))),
+                                    ),
+                                ),
+                            )
+                            .child(self.icon_button("close-search", IconName::Close).p(px(5.)).on_click(cx.listener(|app, _, window, cx| {
+                                app.search_open = false;
+                                app.search.update(cx, |s, cx| s.set_value("", window, cx));
+                                cx.notify();
+                            })))
+                        } else {
+                            d.child(
                                 div()
-                                    .text_color(c.muted)
-                                    .child(Icon::new(IconName::Search).size(px(16.))),
-                            ),
-                        ),
-                    )
+                                    .flex_1()
+                                    .text_size(px(12.5))
+                                    .text_color(if self.show_archived { c.accent } else { c.muted })
+                                    .child(if self.show_archived { t("Archived sessions") } else { t("Workspace") }),
+                            )
+                            .child(self.icon_button("open-search", IconName::Search).p(px(5.)).on_click(cx.listener(|app, _, window, cx| {
+                                app.search_open = true;
+                                app.search.update(cx, |s, cx| s.focus(window, cx));
+                                cx.notify();
+                            })))
+                        }
+                    })
+                    .child({
+                        let archive_tip = if self.show_archived { t("Show active sessions") } else { t("Show archived sessions") };
+                        self.icon_button(
+                            "toggle-archived",
+                            Icon::empty().path(if self.show_archived { assets::ARCHIVE_RESTORE } else { assets::ARCHIVE }),
+                        )
+                        .p(px(5.))
+                        .when(self.show_archived, |b| b.text_color(c.accent).bg(c.hover))
+                        .tooltip(move |window, cx| {
+                            gpui_component::tooltip::Tooltip::new(archive_tip).build(window, cx)
+                        })
+                        .on_click(cx.listener(|app, _, _, cx| {
+                            app.show_archived = !app.show_archived;
+                            cx.notify();
+                        }))
+                    })
                     .child(
-                        self.icon_button("add-project", Icon::empty().path(assets::FOLDER_PLUS))
+                        self.icon_button("add-project", Icon::empty().path(assets::FOLDER_PLUS)).p(px(5.))
                             .on_click(cx.listener(|app, _, _, cx| app.add_project(cx))),
                     )
                     .child(
-                        self.icon_button("new-session", Icon::empty().path(assets::SQUARE_PEN))
-                            .on_mouse_down(
-                                MouseButton::Left,
-                                cx.listener(|app, e: &gpui::MouseDownEvent, _, cx| {
-                                    cx.stop_propagation();
-                                    let items = app.new_session_entries(&app.default_folder());
-                                    app.open_menu(e.position, items, cx);
-                                }),
-                            ),
-                    )
-                    .child(
-                        self.icon_button("open-settings", Icon::empty().path(assets::SETTINGS))
+                        self.icon_button("open-settings", Icon::empty().path(assets::SETTINGS)).p(px(5.))
                             .on_click(
                                 cx.listener(|app, _, window, cx| app.open_settings(window, cx)),
                             ),
                     ),
             )
-            .child(
+            .child({
+                let rendered_projects: Vec<AnyElement> = self
+                    .projects
+                    .iter()
+                    // A host's agent sessions belong to the host, not to the Projects list.
+                    .filter(|p| !self.is_host_workspace(&p.path))
+                    .filter_map(|p| self.render_project(p, &query, cx))
+                    .collect();
+                let empty_archived = self.show_archived && rendered_projects.is_empty();
                 div()
                     .id("project-list")
                     .flex()
@@ -2581,16 +2958,18 @@ impl CrewApp {
                     .min_h(px(0.))
                     .overflow_y_scroll()
                     .pb(px(12.))
-                    .children(
-                        self.projects
-                            .iter()
-                            // A host's agent sessions belong to the host, not to the Projects list.
-                            .filter(|p| !self.is_host_workspace(&p.path))
-                            .filter_map(|p| self.render_project(p, &query, cx)),
-                    ),
-            )
-            .child(self.render_hosts(cx))
-            .child(self.render_roster(cx))
+                    .children(rendered_projects)
+                    .when(empty_archived, |d| {
+                        d.child(
+                            div()
+                                .px(px(12.))
+                                .py(px(18.))
+                                .text_size(px(12.5))
+                                .text_color(c.muted)
+                                .child(t("No archived sessions")),
+                        )
+                    })
+            })
             .into_any_element()
     }
 
@@ -2604,10 +2983,13 @@ impl CrewApp {
             self.sidebar_width + 1.
         };
         let room = (f32::from(window.viewport_size().width) - sidebar - 12. - 3. * 46.).max(120.);
-        let active = self.active();
-        let showing_file = self.layout.focused_session() == Some(FILE_KEY);
+        let active = self.tool_page.is_none().then(|| self.active()).flatten();
+        let active_harness = self.tool_page.is_none().then(|| self.active_harness_header()).flatten();
+        let showing_file = self.tool_page.is_none() && self.layout.focused_session() == Some(FILE_KEY);
         let title = if showing_file {
             self.file_title().unwrap_or_default()
+        } else if let Some((_, ref htitle, _)) = active_harness {
+            htitle.clone()
         } else {
             active
                 .map(|o| o.title.clone().unwrap_or_else(|| t("New session").into()))
@@ -2615,10 +2997,19 @@ impl CrewApp {
         };
         let path = if showing_file {
             self.file_path_text().unwrap_or_default()
+        } else if let Some((_, _, ref hpath)) = active_harness {
+            hpath.clone()
         } else {
             active.map(|o| self.session_place(o)).unwrap_or_default()
         };
         let active_key = active.map(|o| o.key);
+        let active_harness_key = active_harness.map(|(k, _, _)| k);
+        let any_active_session = active_key.is_some() || active_harness_key.is_some();
+        // How many icon buttons fit after the sidebar toggle, a short title and the view switch; the
+        // rest wait for a wider window rather than overlap the window's own buttons.
+        let switch = if active.is_some_and(Self::chat_capable) { 150. } else { 0. };
+        let slots = ((room - 38. - 70. - switch) / 40.).floor().max(0.) as usize;
+        let fits = |rank: usize| rank < slots;
         TitleBar::new()
             .bg(c.main_bg)
             .border_color(c.border)
@@ -2627,6 +3018,7 @@ impl CrewApp {
                     .flex()
                     .items_center()
                     .w(px(room))
+                    .overflow_hidden()
                     .gap(px(8.))
                     .child(
                         self.icon_button(
@@ -2643,14 +3035,17 @@ impl CrewApp {
                         })),
                     )
                     .child(
+                        // Shrinks before the buttons do: a long title is cut, never drawn under them.
                         div()
-                            .flex_none()
+                            .flex_shrink_1()
+                            .min_w(px(40.))
                             .max_w(px(420.))
                             .truncate()
                             .text_size(px(13.5))
                             .text_color(c.text)
                             .child(title),
                     )
+                    .children(self.render_team_header_button(cx))
                     .child(
                         div()
                             .flex_1()
@@ -2661,31 +3056,40 @@ impl CrewApp {
                             .child(path),
                     )
                     .when_some(active_key, |d, key| {
-                        d.child(self.icon_button("restart", IconName::RefreshCw).on_click(
+                        d.children(self.render_view_switch(key, cx))
+                        .when(fits(1), |d| d.child(self.icon_button("restart", IconName::RefreshCw).on_click(
                             cx.listener(|app, _, window, cx| app.restart_active(window, cx)),
-                        ))
-                        .child(
+                        )))
+                        .when(fits(0), |d| d.child(
                             self.icon_button("close", IconName::Close)
                                 .on_click(cx.listener(move |app, _, window, cx| {
                                     app.close_session(key, window, cx)
                                 })),
-                        )
+                        ))
                     })
-                    .child(
+                    .when_some(active_harness_key, |d, key| {
+                        d.when(fits(0), |d| d.child(
+                            self.icon_button("close", IconName::Close)
+                                .on_click(cx.listener(move |app, _, window, cx| {
+                                    app.close_session(key, window, cx)
+                                })),
+                        ))
+                    })
+                    .when(self.tool_page.is_none() && fits(5), |d| d.child(
                         self.icon_button("split-right", Icon::empty().path(assets::SPLIT_RIGHT))
                             .on_click(
                                 cx.listener(|app, _, window, cx| app.split(Dir::Row, window, cx)),
                             ),
-                    )
-                    .child(
+                    ))
+                    .when(self.tool_page.is_none() && fits(6), |d| d.child(
                         self.icon_button("split-down", Icon::empty().path(assets::SPLIT_DOWN))
                             .on_click(
                                 cx.listener(|app, _, window, cx| {
                                     app.split(Dir::Column, window, cx)
                                 }),
                             ),
-                    )
-                    .when(active_key.is_some() || self.files.is_some(), |d| {
+                    ))
+                    .when((any_active_session || self.files.is_some()) && fits(2), |d| {
                         let on = self.files.is_some();
                         d.child(
                             self.icon_button("toggle-files", Icon::empty().path(assets::FILES))
@@ -2695,7 +3099,7 @@ impl CrewApp {
                                 ),
                         )
                     })
-                    .when(active_key.is_some() || self.git.is_some(), |d| {
+                    .when((active_key.is_some() || self.git.is_some()) && fits(3), |d| {
                         let on = self.git.is_some();
                         d.child(
                             self.icon_button("toggle-git", Icon::empty().path(assets::GIT_BRANCH))
@@ -2705,7 +3109,7 @@ impl CrewApp {
                                 ),
                         )
                     })
-                    .child(
+                    .when(fits(4), |d| d.child(
                         self.icon_button("toggle-browser", Icon::empty().path(assets::GLOBE))
                             .when(self.browser.is_some(), |d| d.text_color(c.accent))
                             .on_click(cx.listener(|app, _, window, cx| {
@@ -2715,7 +3119,16 @@ impl CrewApp {
                                     app.open_browser(None, window, cx);
                                 }
                             })),
-                    ),
+                    ))
+                    .when(fits(4), |d| d.child(
+                        self.icon_button("toggle-hosts", Icon::empty().path(assets::SERVER))
+                            .when(self.hosts_open, |d| d.text_color(c.accent))
+                            .tooltip(|window, cx| gpui_component::tooltip::Tooltip::new(t("Hosts")).build(window, cx))
+                            .on_click(cx.listener(|app, _, _, cx| {
+                                app.hosts_open = !app.hosts_open;
+                                cx.notify();
+                            })),
+                    )),
             )
             .into_any_element()
     }
@@ -2744,13 +3157,16 @@ impl CrewApp {
                 .text_color(c.muted)
                 .child(content)
         };
+        let in_chat = Self::shows_chat(o);
         div()
             .flex()
             .flex_col()
             .flex_none()
+            .w_full()
+            .when(in_chat, |d| d.max_w(px(900.)).mx_auto().px(px(24.)))
+            .when(!in_chat, |d| d.px(px(20.)))
             .gap(px(4.))
             .pt(px(6.))
-            .px(px(20.))
             .pb(px(12.))
             .bg(c.main_bg)
             .child(
@@ -2858,11 +3274,11 @@ impl CrewApp {
                                     .justify_center()
                                     .size(px(30.))
                                     .rounded_full()
-                                    .text_color(gpui::white())
+                                    .text_color(if stop { gpui::white() } else { c.on_primary })
                                     .bg(if stop {
                                         gpui::rgb(0xe5484d).into()
                                     } else {
-                                        c.accent
+                                        c.primary
                                     })
                                     .when(empty && !stop, |d| d.opacity(0.25))
                                     .when(!empty || stop, |d| d.cursor_pointer())
@@ -2936,6 +3352,7 @@ impl CrewApp {
         let button = |label: &'static str, agent: &'static str| {
             div()
                 .id(SharedString::from(format!("start-{agent}-{leaf}")))
+                .flex_none()
                 .px(px(16.))
                 .py(px(8.))
                 .rounded(px(10.))
@@ -2960,15 +3377,21 @@ impl CrewApp {
             .items_center()
             .justify_center()
             .gap(px(12.))
+            .px(px(16.))
+            .overflow_hidden()
             .child(
+                // Wraps onto more lines in a narrow pane rather than running off its edges.
                 div()
                     .flex()
+                    .flex_wrap()
+                    .justify_center()
+                    .max_w_full()
                     .gap(px(8.))
                     .child(button(t("Start Claude"), "claude"))
                     .child(button(t("Start Codex"), "codex"))
                     .child(button(t("Start Antigravity"), "agy")),
             )
-            .child(div().text_size(px(12.)).text_color(c.muted).child(folder))
+            .child(div().max_w_full().text_center().text_size(px(12.)).text_color(c.muted).child(folder))
             .into_any_element()
     }
 
@@ -2979,6 +3402,8 @@ impl CrewApp {
         let open = session.and_then(|k| self.by_key(k));
         let title = if session == Some(FILE_KEY) {
             self.file_title().unwrap_or_default()
+        } else if let Some(title) = session.and_then(|k| self.harness_title(k)) {
+            title.into()
         } else {
             open.map(|o| o.title.clone().unwrap_or_else(|| t("New session").into()))
                 .unwrap_or_else(|| t("Empty").into())
@@ -3071,8 +3496,9 @@ impl CrewApp {
                 .min_h(px(0.))
                 .when(split && !focused, |d| d.opacity(0.62))
                 .map(|d| match open {
-                    Some(o) => d.child(o.view.clone()),
+                    Some(o) => d.child(self.render_session_body(o, cx)),
                     None if session == Some(FILE_KEY) => d.child(self.render_file_view(cx)),
+                    None if session.is_some_and(|k| self.is_harness_key(k)) => d.child(self.render_harness_chat(session.unwrap_or_default(), cx)),
                     None => d.child(self.render_empty(leaf, cx)),
                 }),
         )
@@ -3154,8 +3580,9 @@ impl Render for CrewApp {
             self.save_layout_if_changed();
         }
         // GPUI's surface lies above child windows, so a web page only shows through a transparent hole.
-        if self.see_through != self.browser.is_some() {
-            self.see_through = self.browser.is_some();
+        let hole = self.browser.is_some();
+        if self.see_through != hole {
+            self.see_through = hole;
             window.set_background_appearance(if self.see_through {
                 gpui::WindowBackgroundAppearance::Transparent
             } else {
@@ -3172,7 +3599,7 @@ impl Render for CrewApp {
             if window.focused(cx).is_none() {
                 match app.focus_return.take().and_then(|h| h.upgrade()) {
                     Some(handle) => window.focus(&handle, cx),
-                    None if app.active().is_some() => {
+                    None if app.tool_page.is_none() && app.active().is_some() => {
                         app.composer.update(cx, |c, cx| c.focus(window, cx))
                     }
                     None => window.focus(&app.root_focus, cx),
@@ -3181,7 +3608,7 @@ impl Render for CrewApp {
         });
         let c = self.colors;
         let split = self.layout.is_split();
-        let has_composer = self.active().is_some();
+        let has_composer = self.tool_page.is_none() && self.viewing_subagent.is_none() && self.active().is_some();
         let show_usage = self.config.bool("showUsage");
         let body = div()
             .flex()
@@ -3235,14 +3662,21 @@ impl Render for CrewApp {
                                         div()
                                             .flex_1()
                                             .min_h(px(0.))
-                                            .when(split, |d| d.p(px(6.)).bg(c.side_bg))
-                                            .child(self.render_node(&self.layout.root, cx)),
+                                            .when(split && self.tool_page.is_none() && self.viewing_subagent.is_none(), |d| d.p(px(6.)).bg(c.side_bg))
+                                            .child(if let Some(page) = self.tool_page {
+                                                self.render_tool_page(page, cx)
+                                            } else if let Some(view) = self.viewing_subagent.as_ref() {
+                                                self.render_subagent_view(view, cx)
+                                            } else {
+                                                self.render_node(&self.layout.root, cx).into_any_element()
+                                            }),
                                     )
                                     .when(has_composer, |d| d.child(self.render_composer(cx))),
                             )
                             .children(self.render_files_panel(cx))
                             .children(self.render_git_panel(window, cx))
-                            .children(self.render_browser(window, cx)),
+                            .children(self.render_browser(window, cx))
+                            .children(self.render_hosts_drawer(cx)),
                     ),
             );
         div()
@@ -3275,7 +3709,7 @@ impl Render for CrewApp {
                 ))
             })
             .when(show_usage, |d| d.child(self.render_status_bar(cx)))
-            .children(self.render_run_cards(cx))
+            .when(self.tool_page != Some(tool_pages::ToolPage::Tasks), |d| d.children(self.render_run_cards(cx)))
             .children(self.render_approvals(cx))
             .children(self.render_agent_editor(cx))
             .children(self.render_run_result(cx))
@@ -3293,6 +3727,7 @@ impl Render for CrewApp {
             .children(self.render_dialog(cx))
             .children(self.render_prompt(cx))
             .children(self.render_toast())
+            .children(self.render_team_popover(cx))
             .children(self.render_menu(cx))
             .when(self.drag.is_some(), |d| d.child(self.render_drag_layer(cx)))
     }

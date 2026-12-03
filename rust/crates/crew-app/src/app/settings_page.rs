@@ -135,6 +135,10 @@ fn ego_status(paths: &Paths) -> EgoStatus {
 
 impl CrewApp {
     pub(super) fn open_settings(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.open_settings_section(Section::General, window, cx);
+    }
+
+    pub(super) fn open_settings_section(&mut self, section: Section, window: &mut Window, cx: &mut Context<Self>) {
         let text = |config: &Config, key: &str| config.str(key).to_string();
         let plain = |value: String, placeholder: &'static str, window: &mut Window, cx: &mut Context<Self>| {
             cx.new(|cx| InputState::new(window, cx).placeholder(t(placeholder)).default_value(value))
@@ -149,7 +153,7 @@ impl CrewApp {
             }
         }));
         self.settings = Some(SettingsPage {
-            section: Section::General,
+            section,
             search,
             claude_command: plain(text(&config, "claudeCommand"), "", window, cx),
             claude_args: plain(text(&config, "extraArgs"), "e.g. --model opus", window, cx),
@@ -380,9 +384,16 @@ impl CrewApp {
                     .iter()
                     .map(|p| {
                         let count = p.models.len();
+                        let proto_label = match p.protocol.as_str() {
+                            "chat" | "completions" | "openai" => "OpenAI (Chat Completions)",
+                            "responses" => "OpenAI Responses",
+                            "anthropic" => "Anthropic Messages",
+                            "gemini" => "Google Gemini",
+                            other => other,
+                        };
                         let meta = format!(
                             "{} · {}",
-                            if p.protocol == "anthropic" { "Anthropic Messages" } else { "OpenAI Responses" },
+                            proto_label,
                             match (count, zh()) {
                                 (0, true) => "没有模型".to_string(),
                                 (0, false) => "no models".to_string(),
@@ -853,10 +864,29 @@ impl CrewApp {
         let e = self.provider_editor.as_ref()?;
         let hint = |text: &'static str| div().text_size(px(12.)).text_color(c.muted).child(t(text));
         let protocol_entries = vec![
+            entry("OpenAI (Chat Completions)", |app, _, _| { if let Some(e) = app.provider_editor.as_mut() { e.protocol = "chat".into(); } }),
             entry("OpenAI Responses", |app, _, _| { if let Some(e) = app.provider_editor.as_mut() { e.protocol = "responses".into(); } }),
             entry("Anthropic Messages", |app, _, _| { if let Some(e) = app.provider_editor.as_mut() { e.protocol = "anthropic".into(); } }),
+            entry("Google Gemini", |app, _, _| { if let Some(e) = app.provider_editor.as_mut() { e.protocol = "gemini".into(); } }),
         ];
-        let anthropic = e.protocol == "anthropic";
+        let (protocol_label, protocol_hint) = match e.protocol.as_str() {
+            "chat" | "completions" | "openai" => (
+                "OpenAI (Chat Completions)",
+                "Chat Completions (/v1/chat/completions). Works with Magpie, OpenRouter, DeepSeek, OneAPI, vLLM, etc.",
+            ),
+            "anthropic" => (
+                "Anthropic Messages",
+                "For APIs that serve /v1/messages (Anthropic compatible).",
+            ),
+            "gemini" => (
+                "Google Gemini",
+                "For Google Gemini / Generative Language APIs (/v1beta/models).",
+            ),
+            _ => (
+                "OpenAI Responses",
+                "For APIs that serve /v1/responses (OpenAI Responses & Codex compatible).",
+            ),
+        };
         let rows: Vec<AnyElement> = e
             .models
             .iter()
@@ -924,8 +954,8 @@ impl CrewApp {
             .child(self.field(t("API URL"), Input::new(&e.url).small(), None))
             .child(self.field(
                 t("API protocol"),
-                self.select("provider-protocol", if anthropic { "Anthropic Messages" } else { "OpenAI Responses" }, protocol_entries, cx),
-                Some(if anthropic { t("Runs on Claude Code. For APIs that serve /v1/messages.") } else { t("Runs on Codex. For APIs that serve /v1/responses.") }.into()),
+                self.select("provider-protocol", protocol_label, protocol_entries, cx),
+                Some(t(protocol_hint).into()),
             ))
             .child(self.field(t("API key"), Input::new(&e.key).small(), Some(if secrets::can_seal() { t("Saved encrypted with Windows data protection. Agents get it only in the sessions you start on this provider.") } else { t("This system can't encrypt it, so it isn't saved.") }.into())))
             .child(

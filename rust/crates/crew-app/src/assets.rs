@@ -21,6 +21,15 @@ pub const FILES: &str = "crew/files.svg";
 pub const GLOBE: &str = "crew/globe.svg";
 pub const PLUG: &str = "crew/plug.svg";
 pub const PHONE: &str = "crew/phone.svg";
+pub const SHIELD_CHECK: &str = "crew/shield-check.svg";
+pub const TIMER: &str = "crew/timer.svg";
+pub const PIN: &str = "crew/pin.svg";
+pub const PIN_OFF: &str = "crew/pin-off.svg";
+pub const ARCHIVE: &str = "crew/archive.svg";
+pub const ARCHIVE_RESTORE: &str = "crew/archive-restore.svg";
+pub const FORK: &str = "crew/fork.svg";
+pub const COPY: &str = "crew/copy.svg";
+pub const USERS: &str = "crew/users.svg";
 
 /// agy's mark, in its own colours.
 pub fn agy_logo() -> Arc<Image> {
@@ -54,6 +63,15 @@ impl AssetSource for CrewAssets {
             GLOBE => include_bytes!("../assets/icons/globe.svg"),
             PLUG => include_bytes!("../assets/icons/plug.svg"),
             PHONE => include_bytes!("../assets/icons/phone.svg"),
+            SHIELD_CHECK => include_bytes!("../assets/icons/shield-check.svg"),
+            TIMER => include_bytes!("../assets/icons/timer.svg"),
+            PIN => include_bytes!("../assets/icons/pin.svg"),
+            PIN_OFF => include_bytes!("../assets/icons/pin-off.svg"),
+            ARCHIVE => include_bytes!("../assets/icons/archive.svg"),
+            ARCHIVE_RESTORE => include_bytes!("../assets/icons/archive-restore.svg"),
+            FORK => include_bytes!("../assets/icons/fork.svg"),
+            COPY => include_bytes!("../assets/icons/copy.svg"),
+            USERS => include_bytes!("../assets/icons/users.svg"),
             _ => return gpui_kit_assets::Assets.load(path),
         })))
     }
