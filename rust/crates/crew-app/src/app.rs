@@ -347,8 +347,9 @@ impl CrewApp {
     pub fn new(window: &mut Window, cx: &mut Context<Self>) -> Self {
         let paths = Paths::system();
         let config = Config::load(&paths);
-        let dark = match config.str("theme") {
-            "dark" => true,
+        let theme = config.str("theme").to_string();
+        let dark = match theme.as_str() {
+            "dark" | "midnight" => true,
             "light" => false,
             _ => matches!(
                 window.appearance(),
@@ -364,6 +365,9 @@ impl CrewApp {
             None,
             cx,
         );
+        if dark {
+            crate::theme::tint_components(&Colors::for_theme(&theme, dark), cx);
+        }
         crate::i18n::init(config.str("language"));
         window.set_window_title(&format!("Crew {VERSION}"));
 
@@ -475,11 +479,7 @@ impl CrewApp {
             split_bounds: Rc::default(),
             branch: None,
             notice: None,
-            colors: if dark {
-                Colors::dark()
-            } else {
-                Colors::light()
-            },
+            colors: Colors::for_theme(&theme, dark),
             palette: if dark {
                 Palette::dark()
             } else {
@@ -871,7 +871,8 @@ impl CrewApp {
 
     /// The theme and text size changed: everything already open follows.
     fn apply_appearance(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let dark = self.config.str("theme") == "dark";
+        let theme = self.config.str("theme").to_string();
+        let dark = theme == "dark" || theme == "midnight";
         gpui_component::Theme::change(
             if dark {
                 gpui_component::ThemeMode::Dark
@@ -881,16 +882,11 @@ impl CrewApp {
             None,
             cx,
         );
-        self.colors = if dark {
-            Colors::dark()
-        } else {
-            Colors::light()
-        };
-        self.palette = if dark {
-            Palette::dark()
-        } else {
-            Palette::light()
-        };
+        self.colors = Colors::for_theme(&theme, dark);
+        self.palette = Palette::for_theme(&theme, dark);
+        if dark {
+            crate::theme::tint_components(&self.colors, cx);
+        }
         let (palette, size) = (self.palette.clone(), self.config.f32("fontSize", 14.));
         for o in &self.open {
             o.view
@@ -981,6 +977,19 @@ impl CrewApp {
     }
 
     #[allow(clippy::too_many_arguments)]
+    /// agy keeps its own colour scheme; one made for the other kind of background is unreadable in
+    /// Crew's terminal, so it's switched to agy's `terminal` scheme, which follows Crew's theme.
+    /// Returns the notice to show once the session is open.
+    fn fit_agy_colors(&self) -> Option<SharedString> {
+        let b = self.palette.background;
+        let luma = (299 * ((b >> 16) & 0xff) + 587 * ((b >> 8) & 0xff) + 114 * (b & 0xff)) / 1000;
+        crew_core::agy::fit_color_scheme(&self.paths, luma < 128).map(|old| {
+            crate::i18n::t("Antigravity's colour scheme was \"{old}\", which can't be read on this theme; it now follows Crew's theme.")
+                .replace("{old}", &old)
+                .into()
+        })
+    }
+
     fn start(
         &mut self,
         agent: &str,
@@ -1059,6 +1068,7 @@ impl CrewApp {
             env: environment,
             replace_env: true,
         };
+        let agy_note = if agent == "agy" { self.fit_agy_colors() } else { None };
         let term = match Terminal::spawn(&command, 80, 24, self.palette.clone()) {
             Ok(t) => t,
             Err(e) => {
@@ -1080,6 +1090,9 @@ impl CrewApp {
             None
         };
         let key = self.attach(agent, id, cwd, title, resume, Arc::new(term), window, cx);
+        if let Some(note) = agy_note {
+            self.notice = Some(note);
+        }
         if let Some(o) = self.open.iter_mut().find(|o| o.key == key) {
             o.provider = provider;
             // What was picked in it last time.
@@ -1145,6 +1158,7 @@ impl CrewApp {
             env: environment,
             replace_env: true,
         };
+        let agy_note = if agent == "agy" { self.fit_agy_colors() } else { None };
         let term = match Terminal::spawn(&command, 80, 24, self.palette.clone()) {
             Ok(t) => t,
             Err(e) => {
@@ -1155,6 +1169,9 @@ impl CrewApp {
         };
         let title = session.title.as_ref().map(|s| format!("{s} (Fork)"));
         let key = self.attach(agent, new_id, cwd, title, false, Arc::new(term), window, cx);
+        if let Some(note) = agy_note {
+            self.notice = Some(note);
+        }
         if let Some(o) = self.open.iter_mut().find(|o| o.key == key) {
             o.provider = provider;
             o.chips.provider_model = model;
@@ -3616,7 +3633,7 @@ impl Render for CrewApp {
             .min_h(px(0.))
             .when(!self.sidebar_hidden, |d| {
                 d.child(self.render_sidebar(cx))
-                    .child(div().flex_none().w(px(1.)).h_full().bg(c.border))
+                    .child(div().flex_none().w(px(1.)).h_full().bg(c.side_bg).child(div().size_full().bg(c.border)))
             })
             .child(
                 div()

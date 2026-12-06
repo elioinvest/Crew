@@ -66,7 +66,7 @@ fn del_color(dark: bool) -> Hsla {
 
 impl CrewApp {
     fn is_dark(&self) -> bool {
-        self.config.str("theme") == "dark"
+        matches!(self.config.str("theme"), "dark" | "midnight")
     }
 
     fn status_icon(&self, s: char) -> AnyElement {

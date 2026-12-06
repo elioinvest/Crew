@@ -412,9 +412,67 @@ fn read(db: &Path) -> rusqlite::Result<Vec<Session>> {
     Ok(out)
 }
 
+/// agy's own colour schemes drawn for one kind of background; on the other kind their text is
+/// unreadable (dark grey on Crew's dark theme, or pale on its light one).
+const LIGHT_SCHEMES: [&str; 3] = ["light", "solarized light", "colorblind-friendly light"];
+const DARK_SCHEMES: [&str; 4] = ["dark", "solarized dark", "colorblind-friendly dark", "tokyo night"];
+
+/// Before agy starts in one of Crew's terminals: if its colour scheme can't be read on Crew's
+/// current background, switch it to `terminal`, which draws with the terminal's own colours and so
+/// follows Crew's theme, light or dark. `adaptive` is switched too: it asks the terminal for its
+/// background, and on Windows the console host never passes that question on, so it guesses. Every
+/// other setting in the file is left exactly as it was. Returns the scheme it replaced.
+pub fn fit_color_scheme(paths: &Paths, dark: bool) -> Option<String> {
+    let file = paths.home.join(".gemini").join("antigravity-cli").join("settings.json");
+    let raw = std::fs::read_to_string(&file).ok()?;
+    let (fixed, old) = fit_scheme_text(&raw, dark)?;
+    std::fs::write(&file, fixed).ok()?;
+    Some(old)
+}
+
+fn fit_scheme_text(raw: &str, dark: bool) -> Option<(String, String)> {
+    let v: serde_json::Value = serde_json::from_str(raw).ok()?;
+    let old = v.get("colorScheme")?.as_str()?.to_string();
+    let wrong = if dark { LIGHT_SCHEMES.contains(&old.as_str()) } else { DARK_SCHEMES.contains(&old.as_str()) };
+    if !wrong && old != "adaptive" {
+        return None;
+    }
+    // Change only that value, keeping the file's own layout and key order.
+    let key = raw.find("\"colorScheme\"")?;
+    let colon = key + raw[key..].find(':')?;
+    let open = colon + raw[colon..].find('"')?;
+    let close = open + 1 + raw[open + 1..].find('"')?;
+    let fixed = format!("{}\"terminal\"{}", &raw[..open], &raw[close + 1..]);
+    let check: serde_json::Value = serde_json::from_str(&fixed).ok()?;
+    (check.get("colorScheme")?.as_str() == Some("terminal")).then_some((fixed, old))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn colour_schemes_follow_the_crew_theme() {
+        let raw = r#"{
+  "colorScheme": "light",
+  "model": "m",
+  "trustedWorkspaces": ["C:\\a"]
+}"#;
+        let (fixed, old) = fit_scheme_text(raw, true).unwrap();
+        assert_eq!(old, "light");
+        assert_eq!(fixed, raw.replace("\"light\"", "\"terminal\""));
+        assert!(fit_scheme_text(raw, false).is_none(), "a light scheme suits the light theme");
+        let dark = raw.replace("\"light\"", "\"tokyo night\"");
+        assert!(fit_scheme_text(&dark, true).is_none());
+        assert_eq!(fit_scheme_text(&dark, false).unwrap().1, "tokyo night");
+        let adaptive = raw.replace("\"light\"", "\"adaptive\"");
+        assert!(fit_scheme_text(&adaptive, true).is_some() && fit_scheme_text(&adaptive, false).is_some());
+        for keep in ["terminal", "something-new"] {
+            assert!(fit_scheme_text(&raw.replace("\"light\"", &format!("\"{keep}\"")), true).is_none());
+        }
+        assert!(fit_scheme_text("{\"model\": \"m\"}", true).is_none());
+        assert!(fit_scheme_text("not json", true).is_none());
+    }
 
     #[test]
     fn workspace_uris_become_folders() {

@@ -1,6 +1,7 @@
 // Crew, rebuilt in Rust and GPUI.
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
+mod clipboard;
 mod integrity;
 mod app;
 mod assets;

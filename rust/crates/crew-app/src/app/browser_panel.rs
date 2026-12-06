@@ -708,7 +708,7 @@ impl CrewApp {
                 .flex_none()
                 .w(px(width))
                 .h_full()
-                .child(div().flex_none().w(px(1.)).h_full().bg(c.border))
+                .child(div().flex_none().w(px(1.)).h_full().bg(c.main_bg).child(div().size_full().bg(c.border)))
                 .child(
                     div()
                         .flex()

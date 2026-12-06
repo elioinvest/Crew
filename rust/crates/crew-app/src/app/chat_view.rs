@@ -40,6 +40,8 @@ struct Pending {
 struct Step {
     id: String,
     thinking: bool,
+    /// Text the agent said between its steps: shown with them, in gray, not as the answer.
+    said: bool,
     name: String,
     summary: String,
     reference: Option<String>,
@@ -208,6 +210,10 @@ fn rows_of(items: &[Value], pending: &[Pending], busy: bool) -> Vec<Row> {
                     if turn_id.is_empty() {
                         turn_id = id.clone();
                     }
+                    // Only the turn's last text is its answer; what came before joins the steps.
+                    if let Some((aid, atext)) = turn_answers.pop() {
+                        turn_steps.push(Step { id: aid, thinking: false, said: true, name: String::new(), summary: atext, reference: None, result: None, error: false });
+                    }
                     turn_answers.push((id, body));
                 }
             }
@@ -215,9 +221,14 @@ fn rows_of(items: &[Value], pending: &[Pending], busy: bool) -> Vec<Row> {
                 if turn_id.is_empty() {
                     turn_id = id.clone();
                 }
+                // Text said before a step isn't the answer: it goes with the steps.
+                if let Some((aid, atext)) = turn_answers.pop() {
+                    turn_steps.push(Step { id: aid, thinking: false, said: true, name: String::new(), summary: atext, reference: None, result: None, error: false });
+                }
                 turn_steps.push(Step {
                     id,
                     thinking: role == "thinking",
+                    said: false,
                     name: if role == "thinking" { String::new() } else { text("name") },
                     summary: text("text"),
                     reference: it.get("ref").and_then(Value::as_str).map(str::to_string),
@@ -261,6 +272,73 @@ fn short(summary: &str) -> String {
         return s.rsplit(['\\', '/']).find(|p| !p.is_empty()).unwrap_or(s).to_string();
     }
     s.to_string()
+}
+
+/// What kind of step a tool call is, by its name in Claude Code, Codex or Antigravity.
+fn tool_kind(name: &str) -> &'static str {
+    let n = name.to_lowercase();
+    match n.as_str() {
+        "read" | "view_file" | "read_file" | "view_file_outline" | "notebookread" => "read",
+        "write" | "write_to_file" | "create_file" => "write",
+        "edit" | "multiedit" | "notebookedit" | "apply_patch" | "replace_file_content" | "multi_replace_file_content" | "str_replace_editor" => "edit",
+        "grep" | "glob" | "ls" | "grep_search" | "find_by_name" | "list_dir" | "codebase_search" => "search",
+        "bash" | "shell" | "local_shell" | "exec_command" | "run_command" | "command_status" | "send_command_input" | "powershell" | "bashoutput" | "killshell" => "commands",
+        "websearch" | "web_search" | "search_web" => "webSearch",
+        "webfetch" | "web_fetch" | "read_url_content" | "fetch" => "webFetch",
+        "task" | "agent" | "spawn_agent" => "subagents",
+        "todowrite" | "update_plan" | "todo_write" => "plan",
+        "askuserquestion" | "ask_user_question" => "questions",
+        _ if n.starts_with("mcp__") => "tools",
+        _ => "tools",
+    }
+}
+
+/// DeepSeek Harness's words for a step, finished or under way.
+fn step_label(kind: &str, done: bool) -> String {
+    let zh_text = match (kind, done) {
+        ("thinking", _) => "已思考",
+        ("read", true) => "已读取文件",
+        ("read", false) => "正在读取文件",
+        ("write", true) => "已写入文件",
+        ("write", false) => "正在写入文件",
+        ("edit", true) => "修改了文件",
+        ("edit", false) => "正在编辑文件",
+        ("search", true) => "已搜索代码",
+        ("search", false) => "正在搜索代码",
+        ("commands", true) => "执行了命令",
+        ("commands", false) => "正在运行命令",
+        ("webSearch", true) => "已搜索网页",
+        ("webSearch", false) => "正在搜索网页",
+        ("webFetch", true) => "已访问网页",
+        ("webFetch", false) => "正在访问网页",
+        ("subagents", true) => "已协调子智能体",
+        ("subagents", false) => "正在协调子智能体",
+        ("plan", true) => "更新了计划",
+        ("plan", false) => "正在更新计划",
+        ("questions", true) => "向用户提出了问题",
+        ("questions", false) => "等待你的操作",
+        (_, true) => "已调用工具",
+        (_, false) => "正在调用工具",
+    };
+    if zh() {
+        return zh_text.to_string();
+    }
+    match (kind, done) {
+        ("thinking", _) => "Thought",
+        ("read", _) => "Read files",
+        ("write", _) => "Wrote files",
+        ("edit", _) => "Edited files",
+        ("search", _) => "Searched code",
+        ("commands", true) => "Ran commands",
+        ("commands", false) => "Running commands",
+        ("webSearch", _) => "Searched the web",
+        ("webFetch", _) => "Visited pages",
+        ("subagents", _) => "Coordinated subagents",
+        ("plan", _) => "Updated the plan",
+        ("questions", _) => "Asked you",
+        _ => "Called tools",
+    }
+    .to_string()
 }
 
 fn took_text(ms: i64) -> String {
@@ -409,6 +487,14 @@ impl CrewApp {
         div()
             .size_full()
             .bg(c.main_bg)
+            // Selecting text in a message gives it the keyboard: what's typed next, and Ctrl+V, belong
+            // in the prompt box, not lost on the message (which looked like a frozen box).
+            .on_key_down(cx.listener(|app, e: &gpui::KeyDownEvent, window, cx| {
+                let composer = app.composer.clone();
+                if app.typing_to(&composer, e, window, cx) {
+                    cx.stop_propagation();
+                }
+            }))
             .child(list(o.chat.list.clone(), cx.processor(move |app: &mut CrewApp, ix: usize, _window, cx| app.render_chat_row(key, ix, cx))).size_full())
             .into_any_element()
     }
@@ -637,12 +723,30 @@ impl CrewApp {
                 .when(has_steps, |d| d.child(Icon::new(if open { IconName::ChevronDown } else { IconName::ChevronRight }).size(px(13.))))
         });
         let body = (open && has_steps).then(|| {
-            div().flex().flex_col().pt(px(6.)).pl(px(12.)).pb(px(4.)).children(steps.into_iter().map(|s| {
+            div().flex().flex_col().gap(px(2.)).pt(px(8.)).pb(px(4.)).children(steps.into_iter().map(|s| {
                 let shown = o.chat.expanded.contains(&s.id);
                 let (flip, sid) = (s.id.clone(), s.id.clone());
-                let title = if s.thinking { t("Thinking").to_string() } else { s.name.clone() };
+                if s.said {
+                    // What the agent said along the way: gray, like the rest of the process.
+                    return div()
+                        .pl(px(22.))
+                        .py(px(4.))
+                        .text_size(px(13.5))
+                        .text_color(c.muted)
+                        .child(TextView::markdown(SharedString::from(format!("said-{key}-{sid}")), s.summary.clone()).selectable(true))
+                        .into_any_element();
+                }
+                let running = !s.thinking && s.result.is_none() && o.busy;
+                let title = if s.thinking { step_label("thinking", true) } else { step_label(tool_kind(&s.name), !running) };
                 let detail = if s.thinking { s.summary.lines().next().unwrap_or("").to_string() } else { short(&s.summary) };
                 let full = if s.thinking { Some(s.summary.clone()) } else { s.result.clone() };
+                let icon = if s.thinking {
+                    Icon::new(IconName::Bot)
+                } else if s.error {
+                    Icon::new(IconName::CircleX)
+                } else {
+                    Icon::new(IconName::Check)
+                };
                 div()
                     .flex()
                     .flex_col()
@@ -652,16 +756,16 @@ impl CrewApp {
                             .flex()
                             .items_center()
                             .gap(px(8.))
-                            .py(px(3.))
+                            .py(px(4.))
                             .cursor_pointer()
-                            .text_size(px(12.5))
-                            .hover(move |d| d.bg(c.hover))
-                            .rounded(px(5.))
+                            .text_size(px(14.))
+                            .text_color(c.muted)
+                            .hover(move |d| d.text_color(c.text))
                             .on_click(cx.listener(move |app, _, _, cx| app.flip_chat_open(key, &flip, cx)))
-                            .child(div().flex_none().text_color(c.text).font_weight(gpui::FontWeight::MEDIUM).child(title))
-                            .child(div().min_w(px(0.)).truncate().text_color(c.muted).child(detail))
-                            .when(!s.thinking && s.result.is_none() && o.busy, |d| d.child(Spinner::new().color(c.muted).xsmall()))
-                            .when(s.error, |d| d.child(div().flex_none().size(px(6.)).rounded_full().bg(gpui::rgb(0xd93d42)))),
+                            .child(icon.size(px(14.)).text_color(if s.error { gpui::rgb(0xd93d42).into() } else { c.muted }))
+                            .child(div().flex_none().child(title))
+                            .child(div().min_w(px(0.)).truncate().text_size(px(13.5)).child(detail))
+                            .when(!s.thinking && s.result.is_none() && o.busy, |d| d.child(Spinner::new().color(c.muted).xsmall())),
                     )
                     .when_some(full.filter(|f| shown && !f.is_empty()), |d, f| {
                         d.child(
@@ -680,9 +784,41 @@ impl CrewApp {
                                 .child(f),
                         )
                     })
+                    .into_any_element()
             }))
         });
         div().flex().flex_col().children(head).children(body).into_any_element()
+    }
+
+    /// Typing or pasting while a message holds the keyboard (after selecting text in it): the box
+    /// gets the keyboard back, with what was typed or pasted. Copy, select-all and arrows stay with
+    /// the selection.
+    pub(super) fn typing_to(&mut self, input: &Entity<TextareaState>, e: &gpui::KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) -> bool {
+        let m = &e.keystroke.modifiers;
+        if gpui::Focusable::focus_handle(input.read(cx), cx).is_focused(window) {
+            return false;
+        }
+        let paste = (m.control || m.platform) && !m.alt && e.keystroke.key == "v";
+        let typed = if m.control || m.alt || m.platform { None } else { e.keystroke.key_char.clone().filter(|c| !c.is_empty() && !c.chars().any(char::is_control)) };
+        // Keys that act on the selection or move around stay where they are.
+        const STAY: [&str; 14] = ["shift", "control", "alt", "platform", "up", "down", "left", "right", "pageup", "pagedown", "home", "end", "escape", "tab"];
+        let other_key = !(m.control || m.alt || m.platform) && !STAY.contains(&e.keystroke.key.as_str());
+        if !paste && typed.is_none() && !other_key {
+            return false;
+        }
+        input.update(cx, |s, cx| s.focus(window, cx));
+        if paste {
+            // Images go through the box's own paste (attachments); text is put where the cursor is.
+            if *input == self.composer && self.paste_attachments(window, cx) {
+                return true;
+            }
+            if let Some(text) = cx.read_from_clipboard().and_then(|c| c.text()) {
+                input.update(cx, |s, cx| s.insert(text, window, cx));
+            }
+        } else if let Some(text) = typed {
+            input.update(cx, |s, cx| s.insert(text, window, cx));
+        }
+        true
     }
 
     fn flip_chat_open(&mut self, key: u64, id: &str, cx: &mut Context<Self>) {

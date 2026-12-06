@@ -115,6 +115,13 @@ pub(super) struct HarnessChat {
     sent: Vec<(String, usize)>,
     /// Calls waiting for the runtime to be up.
     queued: Vec<(String, Value)>,
+    /// Reasoning effort the runtime starts with; empty for the model's default.
+    effort: String,
+    /// Turns whose usage details, changed files and action cards are opened or set aside.
+    open_usage: HashSet<usize>,
+    open_files: HashSet<(usize, usize)>,
+    dismissed_cards: HashSet<usize>,
+    todos_open: bool,
     _input_events: Subscription,
 }
 
@@ -174,6 +181,19 @@ fn step_label(kind: &str, done: bool) -> &'static str {
         (_, true, false) => "Called tools",
         (_, false, false) => "Working",
     }
+}
+
+/// Reasoning effort choices: the value Harness takes, and its label.
+const EFFORTS: [(&str, &str, &str); 5] = [
+    ("", "默认", "Default"),
+    ("low", "低", "Low"),
+    ("medium", "中", "Medium"),
+    ("high", "高", "High"),
+    ("xhigh", "超高", "Extra high"),
+];
+
+fn effort_label(effort: &str) -> &'static str {
+    EFFORTS.iter().find(|(v, ..)| *v == effort).map_or(EFFORTS[0].1, |(_, z, e)| if zh() { z } else { e })
 }
 
 fn zh_or(zh_text: &'static str, en: &'static str) -> &'static str {
@@ -345,6 +365,11 @@ impl CrewApp {
             scroll: ScrollHandle::new(),
             sent: Vec::new(),
             queued: Vec::new(),
+            effort: self.config.str("harnessEffort").to_string(),
+            open_usage: HashSet::new(),
+            open_files: HashSet::new(),
+            dismissed_cards: HashSet::new(),
+            todos_open: true,
             _input_events: events,
         });
         if self.harness_pump.is_none() {
@@ -433,10 +458,10 @@ impl CrewApp {
         }
         c.starting = true;
         c.error = None;
-        let (paths, cwd, provider, model, id, tx) = (self.paths.clone(), c.cwd.clone(), c.provider.clone(), c.model.clone(), c.id.clone(), c.tx.clone());
+        let (paths, cwd, provider, model, id, tx, effort) = (self.paths.clone(), c.cwd.clone(), c.provider.clone(), c.model.clone(), c.id.clone(), c.tx.clone(), c.effort.clone());
         let resume = !c.events.is_empty();
         let work = cx.background_spawn(async move {
-            let runtime = Runtime::start(&paths, Launch { cwd: &cwd, provider: &provider, model: &model, effort: None }, tx)?;
+            let runtime = Runtime::start(&paths, Launch { cwd: &cwd, provider: &provider, model: &model, effort: Some(effort.as_str()).filter(|e| !e.is_empty()) }, tx)?;
             if resume || harness::log_file(&paths, &id).is_some() {
                 runtime.call("session/resume", json!({ "sessionId": id }), Duration::from_secs(120))?;
             }
@@ -580,6 +605,54 @@ impl CrewApp {
         cx.notify();
     }
 
+    /// The reasoning effort for the session's model; it's the runtime's, so the next message starts one.
+    fn set_effort(&mut self, key: u64, effort: &str, cx: &mut Context<Self>) {
+        let Some(i) = self.chat_index(key) else { return };
+        let c = &mut self.harness_chats[i];
+        if c.effort == effort {
+            return;
+        }
+        c.effort = effort.to_string();
+        if !c.running {
+            if let Some(r) = c.runtime.take() {
+                r.shutdown();
+            }
+        }
+        self.save_setting("harnessEffort", json!(effort));
+        cx.notify();
+    }
+
+    /// Scrolls the chat to a turn (Harness's turn navigation).
+    fn jump_to_turn(&mut self, key: u64, at: usize, cx: &mut Context<Self>) {
+        if let Some(i) = self.chat_index(key) {
+            self.harness_chats[i].scroll.scroll_to_item(at);
+            cx.notify();
+        }
+    }
+
+    /// Takes up an action card the agent offered: it hears so in the next message.
+    fn accept_card(&mut self, key: u64, at: usize, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(i) = self.chat_index(key) else { return };
+        let Some(card) = self.harness_chats[i].chat.turns.get(at).and_then(|t| t.card.clone()) else { return };
+        self.harness_chats[i].dismissed_cards.insert(at);
+        let text = if zh() { format!("好的，请执行：{}", card.title) } else { format!("Yes, go ahead: {}", card.title) };
+        let input = self.harness_chats[i].input.clone();
+        input.update(cx, |s, cx| s.set_value(text, window, cx));
+        self.harness_send(key, window, cx);
+    }
+
+    /// Opens a file a turn changed in Crew's file view.
+    fn open_changed_file(&mut self, key: u64, path: &str, cx: &mut Context<Self>) {
+        let Some(i) = self.chat_index(key) else { return };
+        let cwd = self.harness_chats[i].cwd.clone();
+        let full = if Path::new(path).is_absolute() { PathBuf::from(path) } else { cwd.join(path) };
+        let (root, rel) = match full.strip_prefix(&cwd) {
+            Ok(rel) => (cwd.clone(), rel.to_string_lossy().replace('\\', "/")),
+            Err(_) => (full.parent().map(Path::to_path_buf).unwrap_or_default(), full.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default()),
+        };
+        self.show_file(root, rel, None, cx);
+    }
+
     fn set_route(&mut self, key: u64, provider: String, model: String, cx: &mut Context<Self>) {
         let Some(i) = self.chat_index(key) else { return };
         let c = &mut self.harness_chats[i];
@@ -670,6 +743,22 @@ impl CrewApp {
                                 if params.get("parentSessionId").and_then(Value::as_str) == Some(c.id.as_str()) {
                                     if let Some(child) = params.get("childSessionId").and_then(Value::as_str) {
                                         c.active_subagents.remove(child);
+                                    }
+                                    let said: String = params
+                                        .get("lastAssistantMessage")
+                                        .and_then(Value::as_array)
+                                        .into_iter()
+                                        .flatten()
+                                        .filter_map(|b| b.get("text").and_then(Value::as_str))
+                                        .collect::<Vec<_>>()
+                                        .join(" ");
+                                    let who = params.get("agentId").and_then(Value::as_str).unwrap_or("subagent");
+                                    let ok = params.get("status").and_then(Value::as_str) == Some("ok");
+                                    let head = if zh() { format!("子智能体 {who} {}", if ok { "已完成" } else { "失败" }) } else { format!("Subagent {who} {}", if ok { "finished" } else { "failed" }) };
+                                    let preview: String = said.chars().take(160).collect();
+                                    let text = if preview.is_empty() { head } else { format!("{head}：{preview}") };
+                                    if let Some(turn) = c.chat.turns.last_mut() {
+                                        turn.steps.push(Step::Notice { text, error: !ok });
                                     }
                                 }
                                 continue;
@@ -1133,7 +1222,10 @@ impl CrewApp {
                 Tab::Chat => self.render_chat_body(c, cx),
                 Tab::Trajectory => self.render_trajectory(c),
             })
-            .when(c.tab == Tab::Chat, |d| d.child(self.render_chat_composer(c, cx)))
+            .when(c.tab == Tab::Chat, |d| {
+                d.children(self.todo_card(c, cx).map(|card| div().flex_none().w_full().max_w(px(900.)).mx_auto().px(px(24.)).pb(px(6.)).child(card)))
+                    .child(self.render_chat_composer(c, cx))
+            })
             .into_any_element()
     }
 
@@ -1218,19 +1310,67 @@ impl CrewApp {
                         ),
                 )
             })
-            .child(div().flex().gap(px(28.)).child(tab("hc-tab-chat", zh_or("对话", "Conversation"), Tab::Chat)).child(tab("hc-tab-trajectory", zh_or("轨迹", "Trajectory"), Tab::Trajectory)))
+            .child(
+                div()
+                    .flex()
+                    .items_end()
+                    .gap(px(28.))
+                    .child(tab("hc-tab-chat", zh_or("对话", "Conversation"), Tab::Chat))
+                    .child(tab("hc-tab-trajectory", zh_or("轨迹", "Trajectory"), Tab::Trajectory))
+                    .child(div().flex_1())
+                    .when(c.chat.turns.iter().filter(|t| t.user.is_some()).count() > 1, |d| {
+                        d.child(
+                            div()
+                                .id(("hc-turn-nav", key as usize))
+                                .flex()
+                                .items_center()
+                                .gap(px(4.))
+                                .mb(px(8.))
+                                .px(px(8.))
+                                .py(px(3.))
+                                .rounded(px(6.))
+                                .cursor_pointer()
+                                .text_size(px(12.5))
+                                .text_color(colors.muted)
+                                .hover(move |s| s.bg(colors.hover).text_color(colors.text))
+                                .on_mouse_down(
+                                    MouseButton::Left,
+                                    cx.listener(move |app, e: &gpui::MouseDownEvent, _, cx| {
+                                        cx.stop_propagation();
+                                        let Some(i) = app.chat_index(key) else { return };
+                                        let items = app.harness_chats[i]
+                                            .chat
+                                            .turns
+                                            .iter()
+                                            .enumerate()
+                                            .filter_map(|(at, turn)| {
+                                                let said = turn.user.as_ref()?.text.lines().next().unwrap_or("").chars().take(40).collect::<String>();
+                                                let label = if zh() { format!("第 {} 轮 · {said}", at + 1) } else { format!("Turn {} · {said}", at + 1) };
+                                                Some(overlays::entry(label, move |app, _, cx| app.jump_to_turn(key, at, cx)))
+                                            })
+                                            .collect();
+                                        app.open_menu(e.position, items, cx);
+                                    }),
+                                )
+                                .child(zh_or("轮次导航", "Turns"))
+                                .child(Icon::new(IconName::ChevronDown).size(px(11.))),
+                        )
+                    }),
+            )
             .into_any_element()
     }
 
     fn render_chat_body(&self, c: &HarnessChat, cx: &mut Context<Self>) -> AnyElement {
         let colors = self.colors;
-        let mut column = div().w_full().max_w(px(900.)).mx_auto().px(px(24.)).py(px(18.)).flex().flex_col().gap(px(6.));
-        if c.loading && c.chat.turns.is_empty() {
-            column = column.child(div().py(px(60.)).flex().justify_center().text_size(px(13.)).text_color(colors.muted).child(t("Loading the conversation…")));
-        }
+        // Each turn is a child of its own, first, so turn navigation can scroll to one by its index.
+        let mut items: Vec<AnyElement> = Vec::new();
         let last = c.chat.turns.len().saturating_sub(1);
         for (i, turn) in c.chat.turns.iter().enumerate() {
-            column = column.child(self.render_turn(c, i, turn, i == last, cx));
+            items.push(self.render_turn(c, i, turn, i == last, cx));
+        }
+        let mut column = div().flex().flex_col().gap(px(6.));
+        if c.loading && c.chat.turns.is_empty() {
+            column = column.child(div().py(px(60.)).flex().justify_center().text_size(px(13.)).text_color(colors.muted).child(t("Loading the conversation…")));
         }
         for (text, images) in &c.sent {
             column = column.child(self.user_bubble(c.key, &format!("sent-{text}"), text, *images, 0, true, cx));
@@ -1248,14 +1388,294 @@ impl CrewApp {
         if let Some(e) = &c.error {
             column = column.child(self.failure_row(e, "", None));
         }
+        items.push(column.into_any_element());
+        let wrap = |el: AnyElement| div().w_full().max_w(px(900.)).mx_auto().px(px(24.)).child(el);
         div()
             .id(("hc-body", c.key as usize))
+            .on_key_down({
+                let key = c.key;
+                cx.listener(move |app, e: &gpui::KeyDownEvent, window, cx| {
+                    let Some(input) = app.harness_chats.iter().find(|c| c.key == key).map(|c| c.input.clone()) else { return };
+                    if app.typing_to(&input, e, window, cx) {
+                        cx.stop_propagation();
+                    }
+                })
+            })
             .flex_1()
             .min_h(px(0.))
             .overflow_y_scroll()
             .track_scroll(&c.scroll)
-            .child(column)
+            .flex()
+            .flex_col()
+            .gap(px(6.))
+            .py(px(18.))
+            .children(items.into_iter().map(wrap))
             .into_any_element()
+    }
+
+    /// A turn's changed-files card: each file, how it changed, and the change itself when opened.
+    fn changed_files_card(&self, c: &HarnessChat, at: usize, turn: &Turn, cx: &mut Context<Self>) -> Option<AnyElement> {
+        if turn.files.is_empty() || turn.ending.is_none() {
+            return None;
+        }
+        let colors = self.colors;
+        let key = c.key;
+        let green = gpui::rgb(0x1a7f37);
+        let red = gpui::rgb(0xcf222e);
+        let mut card = div().flex().flex_col().mt(px(8.)).rounded(px(12.)).border_1().border_color(colors.border).bg(colors.card).overflow_hidden();
+        let head = if zh() { format!("修改了 {} 个文件", turn.files.len()) } else { format!("Changed {} file(s)", turn.files.len()) };
+        card = card.child(div().px(px(14.)).py(px(9.)).text_size(px(13.)).text_color(colors.muted).border_b_1().border_color(colors.border).child(head));
+        for (fi, f) in turn.files.iter().enumerate() {
+            let open = c.open_files.contains(&(at, fi));
+            let (added, removed) = f.edits.iter().fold((0usize, 0usize), |(a, r), e| (a + e.new.lines().count(), r + e.old.lines().count()));
+            let name = f.path.rsplit(['\\', '/']).next().unwrap_or(&f.path).to_string();
+            let path = f.path.clone();
+            card = card.child(
+                div()
+                    .id(("hc-file", (key as usize * 1000 + at) * 100 + fi))
+                    .flex()
+                    .items_center()
+                    .gap(px(8.))
+                    .px(px(14.))
+                    .py(px(7.))
+                    .cursor_pointer()
+                    .text_size(px(13.))
+                    .hover(move |s| s.bg(colors.hover))
+                    .on_click(cx.listener(move |app, _, _, cx| {
+                        if let Some(i) = app.chat_index(key) {
+                            let set = &mut app.harness_chats[i].open_files;
+                            if !set.remove(&(at, fi)) {
+                                set.insert((at, fi));
+                            }
+                        }
+                        cx.notify();
+                    }))
+                    .child(Icon::new(if open { IconName::ChevronDown } else { IconName::ChevronRight }).size(px(12.)).text_color(colors.muted))
+                    .child(Icon::new(IconName::File).size(px(14.)).text_color(colors.muted))
+                    .child(div().flex_none().text_color(colors.text).child(name))
+                    .child(div().min_w(px(0.)).truncate().text_size(px(12.)).text_color(colors.muted).child(f.path.clone()))
+                    .child(div().flex_1())
+                    .when(f.written, |d| d.child(div().flex_none().text_size(px(11.5)).text_color(colors.muted).child(zh_or("写入", "written"))))
+                    .child(div().flex_none().font_family(crate::terminal_view::FONT_FAMILY).text_size(px(12.)).text_color(green).child(format!("+{added}")))
+                    .when(removed > 0, |d| d.child(div().flex_none().font_family(crate::terminal_view::FONT_FAMILY).text_size(px(12.)).text_color(red).child(format!("-{removed}"))))
+                    .child(
+                        div()
+                            .id(("hc-file-open", (key as usize * 1000 + at) * 100 + fi))
+                            .flex_none()
+                            .px(px(6.))
+                            .rounded(px(5.))
+                            .text_size(px(12.))
+                            .text_color(colors.accent)
+                            .hover(move |s| s.bg(colors.hover))
+                            .on_click(cx.listener(move |app, _, _, cx| {
+                                cx.stop_propagation();
+                                app.open_changed_file(key, &path, cx);
+                            }))
+                            .child(zh_or("打开", "Open")),
+                    ),
+            );
+            if open {
+                let mut diff = div().flex().flex_col().mx(px(14.)).mb(px(8.)).px(px(10.)).py(px(6.)).rounded(px(8.)).bg(colors.side_bg).font_family(crate::terminal_view::FONT_FAMILY).text_size(px(12.)).max_h(px(320.)).overflow_hidden();
+                let mut shown = 0;
+                'edits: for e in &f.edits {
+                    for line in e.old.lines() {
+                        if shown > 80 {
+                            break 'edits;
+                        }
+                        diff = diff.child(div().text_color(red).bg(red.opacity(0.08)).child(format!("- {line}")));
+                        shown += 1;
+                    }
+                    for line in e.new.lines() {
+                        if shown > 80 {
+                            break 'edits;
+                        }
+                        diff = diff.child(div().text_color(green).bg(green.opacity(0.08)).child(format!("+ {line}")));
+                        shown += 1;
+                    }
+                    diff = diff.child(div().h(px(6.)));
+                }
+                card = card.child(diff);
+            }
+        }
+        Some(card.into_any_element())
+    }
+
+    /// The turn's footer: its token use, opened for the details (Harness's turn usage).
+    fn usage_row(&self, c: &HarnessChat, at: usize, turn: &Turn, cx: &mut Context<Self>) -> Option<AnyElement> {
+        if turn.usage.is_empty() || turn.ending.is_none() {
+            return None;
+        }
+        let colors = self.colors;
+        let key = c.key;
+        let u = &turn.usage;
+        let k = |n: u64| if n >= 1000 { format!("{:.1}k", n as f64 / 1000.) } else { n.to_string() };
+        let open = c.open_usage.contains(&at);
+        let mut row = div().flex().flex_col().gap(px(4.)).pt(px(4.)).child(
+            div()
+                .id(("hc-usage", key as usize * 10_000 + at))
+                .flex()
+                .items_center()
+                .gap(px(6.))
+                .cursor_pointer()
+                .text_size(px(12.))
+                .text_color(colors.muted)
+                .hover(move |s| s.text_color(colors.text))
+                .on_click(cx.listener(move |app, _, _, cx| {
+                    if let Some(i) = app.chat_index(key) {
+                        let set = &mut app.harness_chats[i].open_usage;
+                        if !set.remove(&at) {
+                            set.insert(at);
+                        }
+                    }
+                    cx.notify();
+                }))
+                .child(if zh() { format!("用量 {}", k(u.total)) } else { format!("Usage {}", k(u.total)) })
+                .child(Icon::new(if open { IconName::ChevronDown } else { IconName::ChevronRight }).size(px(11.))),
+        );
+        if open {
+            let line = |label: &str, value: String| div().flex().gap(px(10.)).child(div().w(px(110.)).text_color(colors.muted).child(label.to_string())).child(div().text_color(colors.text).child(value));
+            let uncached = u.input.saturating_sub(u.cache_read);
+            let mut table = div().flex().flex_col().gap(px(2.)).px(px(10.)).py(px(8.)).rounded(px(8.)).bg(colors.side_bg).text_size(px(12.));
+            table = table.child(div().pb(px(2.)).font_weight(gpui::FontWeight::SEMIBOLD).text_color(colors.text).child(zh_or("本轮用量", "This turn's usage")));
+            if !turn.route.is_empty() {
+                table = table.child(line(zh_or("提供方 / 模型", "Provider / model"), turn.route.clone()));
+            }
+            if u.input > 0 && u.cache_read > 0 {
+                table = table.child(line(zh_or("缓存命中", "Cache hit"), format!("{:.0}%", u.cache_read as f64 * 100. / u.input as f64)));
+            }
+            table = table.child(line(zh_or("未缓存输入", "Uncached input"), k(uncached)));
+            if u.cache_read > 0 {
+                table = table.child(line(zh_or("缓存读取", "Cache read"), k(u.cache_read)));
+            }
+            if u.cache_write > 0 {
+                table = table.child(line(zh_or("缓存写入", "Cache write"), k(u.cache_write)));
+            }
+            let output = if u.reasoning > 0 { if zh() { format!("{}（其中推理 {}）", k(u.output), k(u.reasoning)) } else { format!("{} ({} reasoning)", k(u.output), k(u.reasoning)) } } else { k(u.output) };
+            table = table.child(line(zh_or("输出", "Output"), output));
+            row = row.child(table);
+        }
+        Some(row.into_any_element())
+    }
+
+    /// An action card the agent offered: take it up, or set it aside.
+    fn action_card(&self, c: &HarnessChat, at: usize, turn: &Turn, cx: &mut Context<Self>) -> Option<AnyElement> {
+        let card = turn.card.as_ref().filter(|_| turn.ending.is_some() && !c.dismissed_cards.contains(&at))?;
+        let colors = self.colors;
+        let key = c.key;
+        Some(
+            div()
+                .flex()
+                .flex_col()
+                .gap(px(8.))
+                .mt(px(8.))
+                .p(px(14.))
+                .rounded(px(12.))
+                .border_1()
+                .border_color(colors.accent.opacity(0.35))
+                .bg(colors.accent.opacity(0.05))
+                .child(div().text_size(px(14.)).font_weight(gpui::FontWeight::SEMIBOLD).text_color(colors.text).child(card.title.clone()))
+                .child(div().text_size(px(13.)).text_color(colors.muted).child(card.brief.clone()))
+                .child(
+                    div()
+                        .flex()
+                        .justify_end()
+                        .gap(px(8.))
+                        .child(self.button(SharedString::from(format!("hc-card-no-{key}-{at}")), zh_or("不用了", "Not now"), false).on_click(cx.listener(move |app, _, _, cx| {
+                            if let Some(i) = app.chat_index(key) {
+                                app.harness_chats[i].dismissed_cards.insert(at);
+                            }
+                            cx.notify();
+                        })))
+                        .child(self.button(SharedString::from(format!("hc-card-yes-{key}-{at}")), zh_or("采纳", "Accept"), true).on_click(cx.listener(move |app, _, window, cx| app.accept_card(key, at, window, cx)))),
+                )
+                .into_any_element(),
+        )
+    }
+
+    /// Files the agent presented as its results.
+    fn presented_files(&self, c: &HarnessChat, turn: &Turn, cx: &mut Context<Self>) -> Option<AnyElement> {
+        if turn.presented.is_empty() || turn.ending.is_none() {
+            return None;
+        }
+        let colors = self.colors;
+        let key = c.key;
+        Some(
+            div()
+                .flex()
+                .flex_wrap()
+                .gap(px(8.))
+                .mt(px(8.))
+                .children(turn.presented.iter().enumerate().map(|(pi, (path, description))| {
+                    let open = path.clone();
+                    let name = path.rsplit(['\\', '/']).next().unwrap_or(path).to_string();
+                    div()
+                        .id(SharedString::from(format!("hc-present-{key}-{pi}-{path}")))
+                        .flex()
+                        .items_center()
+                        .gap(px(8.))
+                        .px(px(12.))
+                        .py(px(8.))
+                        .rounded(px(10.))
+                        .border_1()
+                        .border_color(colors.border)
+                        .bg(colors.card)
+                        .cursor_pointer()
+                        .hover(move |s| s.bg(colors.hover))
+                        .on_click(cx.listener(move |app, _, _, cx| app.open_changed_file(key, &open, cx)))
+                        .child(Icon::new(IconName::File).size(px(16.)).text_color(colors.accent))
+                        .child(div().flex().flex_col().child(div().text_size(px(13.)).text_color(colors.text).child(name)).when(!description.is_empty(), |d| d.child(div().text_size(px(12.)).text_color(colors.muted).child(description.clone()))))
+                }))
+                .into_any_element(),
+        )
+    }
+
+    /// The agent's checklist above the box, as its last todo_write left it.
+    fn todo_card(&self, c: &HarnessChat, cx: &mut Context<Self>) -> Option<AnyElement> {
+        let todos = &c.chat.todos;
+        if todos.is_empty() || todos.iter().all(|t| t.status == "completed") && !c.running {
+            return None;
+        }
+        let colors = self.colors;
+        let key = c.key;
+        let done = todos.iter().filter(|t| t.status == "completed").count();
+        let open = c.todos_open;
+        let mut card = div().flex().flex_col().gap(px(4.)).px(px(14.)).py(px(8.)).rounded(px(12.)).border_1().border_color(colors.border).bg(colors.card).child(
+            div()
+                .id(("hc-todos", key as usize))
+                .flex()
+                .items_center()
+                .gap(px(6.))
+                .cursor_pointer()
+                .text_size(px(13.))
+                .text_color(colors.text)
+                .on_click(cx.listener(move |app, _, _, cx| {
+                    if let Some(i) = app.chat_index(key) {
+                        app.harness_chats[i].todos_open = !app.harness_chats[i].todos_open;
+                    }
+                    cx.notify();
+                }))
+                .child(Icon::new(IconName::CircleCheck).size(px(14.)).text_color(colors.accent))
+                .child(div().flex_1().child(if zh() { format!("待办 {done}/{}", todos.len()) } else { format!("To-dos {done}/{}", todos.len()) }))
+                .child(Icon::new(if open { IconName::ChevronDown } else { IconName::ChevronUp }).size(px(12.)).text_color(colors.muted)),
+        );
+        if open {
+            for item in todos {
+                let (mark, color) = match item.status.as_str() {
+                    "completed" => ("✓", colors.muted),
+                    "in_progress" => ("◐", colors.accent),
+                    _ => ("○", colors.muted),
+                };
+                card = card.child(
+                    div()
+                        .flex()
+                        .gap(px(8.))
+                        .text_size(px(13.))
+                        .child(div().flex_none().w(px(14.)).text_color(color).child(mark))
+                        .child(div().min_w(px(0.)).text_color(if item.status == "completed" { colors.muted } else { colors.text }).when(item.status == "completed", |d| d.line_through()).child(item.content.clone())),
+                );
+            }
+        }
+        Some(card.into_any_element())
     }
 
     fn user_bubble(&self, key: u64, id: &str, text: &str, images: usize, time: i64, pending: bool, cx: &mut Context<Self>) -> AnyElement {
@@ -1278,7 +1698,7 @@ impl CrewApp {
                     .text_color(colors.text)
                     .when(pending, |d| d.opacity(0.7))
                     .when(images > 0, |d| d.child(div().text_size(px(12.)).text_color(colors.muted).child(if zh() { format!("{images} 张图片") } else { format!("{images} image(s)") })))
-                    .when(!text.is_empty(), |d| d.child(TextView::markdown(SharedString::from(format!("hc-u-{key}-{id}")), text.to_string()).selectable(true))),
+                    .when(!text.is_empty(), |d| d.child(TextView::markdown(SharedString::from(format!("hc-u-{key}-{id}")), hc::mask_secrets(text)).selectable(true))),
             )
             .child(
                 div()
@@ -1363,6 +1783,7 @@ impl CrewApp {
         } else if !turn.answer.is_empty() {
             d = d.child(div().pt(px(4.)).text_size(px(14.)).text_color(colors.muted).child(TextView::markdown(SharedString::from(format!("hc-a-{key}-{at}")), turn.answer.clone()).selectable(true)));
         }
+        d = d.children(self.presented_files(c, turn, cx)).children(self.changed_files_card(c, at, turn, cx)).children(self.action_card(c, at, turn, cx)).children(self.usage_row(c, at, turn, cx));
         d.into_any_element()
     }
 
@@ -1754,24 +2175,6 @@ impl CrewApp {
                                     .on_click(cx.listener(move |app, _, _, cx| app.pick_harness_images(key, cx)))
                                     .child(Icon::new(IconName::Plus).size(px(16.))),
                             )
-                            .child(
-                                chip("hc-preset")
-                                    .on_mouse_down(
-                                        MouseButton::Left,
-                                        cx.listener(move |app, e: &gpui::MouseDownEvent, _, cx| {
-                                            cx.stop_propagation();
-                                            let current = app.chat_index(key).map(|i| app.harness_chats[i].chat.preset.clone()).unwrap_or_default();
-                                            let items = ["read-only", "workspace-write", "danger-full-access"]
-                                                .into_iter()
-                                                .map(|p| overlays::entry(preset_label(p), move |app, _, cx| app.set_preset(key, p, cx)).checked(current == p || current.is_empty() && p == "workspace-write"))
-                                                .collect();
-                                            app.open_menu_above(e.position, items, cx);
-                                        }),
-                                    )
-                                    .child(Icon::empty().path(assets::SHIELD_CHECK).size(px(14.)))
-                                    .child(preset_label(&preset))
-                                    .child(Icon::new(IconName::ChevronDown).size(px(12.)).text_color(colors.muted)),
-                            )
                             .child(div().flex_1())
                             .child(
                                 chip("hc-model")
@@ -1804,6 +2207,44 @@ impl CrewApp {
                                     )
                                     .children(model_icon)
                                     .child(model_label)
+                                    .child(Icon::new(IconName::ChevronDown).size(px(12.)).text_color(colors.muted)),
+                            )
+                            .child(
+                                chip("hc-effort")
+                                    .on_mouse_down(
+                                        MouseButton::Left,
+                                        cx.listener(move |app, e: &gpui::MouseDownEvent, _, cx| {
+                                            cx.stop_propagation();
+                                            let current = app.chat_index(key).map(|i| app.harness_chats[i].effort.clone()).unwrap_or_default();
+                                            let items = EFFORTS
+                                                .iter()
+                                                .map(|(value, zh_label, en)| {
+                                                    let v = *value;
+                                                    overlays::entry(if zh() { *zh_label } else { *en }, move |app, _, cx| app.set_effort(key, v, cx)).checked(current == *value)
+                                                })
+                                                .collect();
+                                            app.open_menu_above(e.position, items, cx);
+                                        }),
+                                    )
+                                    .child(effort_label(&c.effort))
+                                    .child(Icon::new(IconName::ChevronDown).size(px(12.)).text_color(colors.muted)),
+                            )
+                            .child(
+                                chip("hc-preset")
+                                    .on_mouse_down(
+                                        MouseButton::Left,
+                                        cx.listener(move |app, e: &gpui::MouseDownEvent, _, cx| {
+                                            cx.stop_propagation();
+                                            let current = app.chat_index(key).map(|i| app.harness_chats[i].chat.preset.clone()).unwrap_or_default();
+                                            let items = ["read-only", "workspace-write", "danger-full-access"]
+                                                .into_iter()
+                                                .map(|p| overlays::entry(preset_label(p), move |app, _, cx| app.set_preset(key, p, cx)).checked(current == p || current.is_empty() && p == "workspace-write"))
+                                                .collect();
+                                            app.open_menu_above(e.position, items, cx);
+                                        }),
+                                    )
+                                    .child(Icon::empty().path(assets::SHIELD_CHECK).size(px(14.)))
+                                    .child(preset_label(&preset))
                                     .child(Icon::new(IconName::ChevronDown).size(px(12.)).text_color(colors.muted)),
                             )
                             .child(

@@ -4,7 +4,58 @@
 //! how the turn ended. The same events come from the session's log (its history) and live from the
 //! runtime, so one reader serves both.
 
+use std::sync::LazyLock;
+
+use regex::Regex;
 use serde_json::Value;
+
+/// A turn's token use, summed over its model calls (Harness's turn usage).
+#[derive(Clone, Debug, PartialEq, Default)]
+pub struct Usage {
+    pub input: u64,
+    pub output: u64,
+    pub cache_read: u64,
+    pub cache_write: u64,
+    pub reasoning: u64,
+    pub total: u64,
+}
+
+impl Usage {
+    pub fn is_empty(&self) -> bool {
+        self.input == 0 && self.output == 0 && self.total == 0
+    }
+}
+
+/// One edit to a file: what was replaced and with what.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Edit {
+    pub old: String,
+    pub new: String,
+}
+
+/// A file a turn changed (Harness's changed-files card).
+#[derive(Clone, Debug, PartialEq)]
+pub struct FileChange {
+    pub path: String,
+    /// Written whole (created or replaced): its content is the one edit's `new`.
+    pub written: bool,
+    pub edits: Vec<Edit>,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct TodoItem {
+    pub content: String,
+    /// pending, in_progress or completed.
+    pub status: String,
+}
+
+/// An action card the agent offered at the end of its answer.
+#[derive(Clone, Debug, PartialEq)]
+pub struct ActionCard {
+    pub action: String,
+    pub title: String,
+    pub brief: String,
+}
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct UserMessage {
@@ -45,6 +96,13 @@ pub struct Turn {
     pub started: i64,
     pub ended: i64,
     pub step_count: u64,
+    pub usage: Usage,
+    /// The provider and model its requests went to.
+    pub route: String,
+    pub files: Vec<FileChange>,
+    /// Files the agent presented as its results (the `present` tool): path and description.
+    pub presented: Vec<(String, String)>,
+    pub card: Option<ActionCard>,
 }
 
 #[derive(Clone, Debug, PartialEq, Default)]
@@ -57,6 +115,8 @@ pub struct Chat {
     pub goal: Option<String>,
     pub provider: String,
     pub model: String,
+    /// The agent's checklist, as its last `todo_write` left it.
+    pub todos: Vec<TodoItem>,
 }
 
 impl Chat {
@@ -127,6 +187,8 @@ pub fn apply(chat: &mut Chat, event: &Value) {
         "request/context" => {
             chat.provider = data.get("provider").and_then(Value::as_str).unwrap_or("").to_string();
             chat.model = data.get("model").and_then(Value::as_str).unwrap_or("").to_string();
+            let route = format!("{} / {}", chat.provider, chat.model);
+            current(chat).route = route;
         }
         "turn/start" => {
             let number = data.get("turn").and_then(Value::as_u64).unwrap_or(0);
@@ -159,6 +221,15 @@ pub fn apply(chat: &mut Chat, event: &Value) {
         }
         "assistant/message" => {
             let turn = current(chat);
+            if let Some(u) = data.get("usage") {
+                let n = |k: &str| u.get(k).and_then(Value::as_u64).unwrap_or(0);
+                turn.usage.input += n("inputTokens");
+                turn.usage.output += n("outputTokens");
+                turn.usage.cache_read += n("cacheReadTokens");
+                turn.usage.cache_write += n("cacheWriteTokens");
+                turn.usage.reasoning += n("reasoningTokens");
+                turn.usage.total += n("totalTokens").max(n("inputTokens") + n("outputTokens"));
+            }
             let mut said = Vec::new();
             for block in data.pointer("/message/content").and_then(Value::as_array).into_iter().flatten() {
                 match block.get("type").and_then(Value::as_str) {
@@ -172,7 +243,10 @@ pub fn apply(chat: &mut Chat, event: &Value) {
                     _ => {}
                 }
             }
-            let text = said.join("\n\n");
+            let (text, card) = take_card(&said.join("\n\n"));
+            if card.is_some() {
+                turn.card = card;
+            }
             if !text.is_empty() {
                 // The latest text is the answer for now; earlier text becomes a step.
                 if !turn.answer.is_empty() {
@@ -202,14 +276,35 @@ pub fn apply(chat: &mut Chat, event: &Value) {
             let (text, _) = text_of(data.pointer("/message/content"));
             let failed = data.pointer("/message/isError").and_then(Value::as_bool) == Some(true) || data.get("error").is_some();
             let code = data.pointer("/error/code").and_then(Value::as_str).unwrap_or("").to_string();
+            let mut done: Option<(String, String)> = None;
             for turn in chat.turns.iter_mut().rev() {
-                if let Some(Step::Tool { result, error, .. }) = turn.steps.iter_mut().rev().find(|s| matches!(s, Step::Tool { call_id, .. } if call_id == id)) {
+                if let Some(Step::Tool { result, error, name, arguments, .. }) = turn.steps.iter_mut().rev().find(|s| matches!(s, Step::Tool { call_id, .. } if call_id == id)) {
                     *result = Some(text);
                     if failed {
                         *error = Some(if code.is_empty() { "ERROR".into() } else { code });
+                    } else {
+                        done = Some((name.clone(), arguments.clone()));
+                    }
+                    let (name, arguments) = (name.clone(), arguments.clone());
+                    if !failed {
+                        note_result(turn, &name, &arguments);
                     }
                     break;
                 }
+            }
+            if let Some((name, arguments)) = done.filter(|(n, _)| n == "todo_write") {
+                let _ = name;
+                let args: Value = serde_json::from_str(&arguments).unwrap_or(Value::Null);
+                chat.todos = args
+                    .get("todos")
+                    .and_then(Value::as_array)
+                    .into_iter()
+                    .flatten()
+                    .map(|t| TodoItem {
+                        content: t.get("content").and_then(Value::as_str).unwrap_or("").to_string(),
+                        status: t.get("status").and_then(Value::as_str).unwrap_or("pending").to_string(),
+                    })
+                    .collect();
             }
         }
         "turn/end" => {
@@ -227,6 +322,62 @@ pub fn apply(chat: &mut Chat, event: &Value) {
         }
         _ => {}
     }
+}
+
+/// What a successful tool call leaves on its turn: the files it changed or presented.
+fn note_result(turn: &mut Turn, name: &str, arguments: &str) {
+    let args: Value = serde_json::from_str(arguments).unwrap_or(Value::Null);
+    let s = |k: &str| args.get(k).and_then(Value::as_str).unwrap_or("").to_string();
+    match name {
+        "write" | "edit" | "str_replace_editor" => {
+            let path = s("file_path");
+            let path = if path.is_empty() { s("path") } else { path };
+            if path.is_empty() {
+                return;
+            }
+            let written = name == "write";
+            let edit = if written { Edit { old: String::new(), new: s("content") } } else { Edit { old: s("old_string"), new: s("new_string") } };
+            match turn.files.iter_mut().find(|f| f.path == path) {
+                Some(f) if written => {
+                    f.written = true;
+                    f.edits = vec![edit];
+                }
+                Some(f) => f.edits.push(edit),
+                None => turn.files.push(FileChange { path, written, edits: vec![edit] }),
+            }
+        }
+        "present" => {
+            for f in args.get("files").and_then(Value::as_array).into_iter().flatten() {
+                let path = f.get("path").and_then(Value::as_str).unwrap_or("").to_string();
+                if !path.is_empty() && !turn.presented.iter().any(|(p, _)| *p == path) {
+                    turn.presented.push((path, f.get("description").and_then(Value::as_str).unwrap_or("").to_string()));
+                }
+            }
+        }
+        _ => {}
+    }
+}
+
+/// An answer's `action-card` block, taken out of its text (Harness hides it and shows a card).
+pub fn take_card(text: &str) -> (String, Option<ActionCard>) {
+    static FENCE: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"(?ms)^ {0,3}```action-card[ \t]*\n(.*?)\n {0,3}```[ \t]*$\n?").unwrap());
+    let Some(m) = FENCE.captures(text) else { return (text.to_string(), None) };
+    let card = serde_json::from_str::<Value>(&m[1]).ok().and_then(|v| {
+        let s = |k: &str| v.get(k).and_then(Value::as_str).unwrap_or("").trim().to_string();
+        let card = ActionCard { action: s("action"), title: s("title"), brief: s("brief") };
+        (!card.title.is_empty() && !card.brief.is_empty()).then_some(card)
+    });
+    let rest = format!("{}{}", &text[..m.get(0).map_or(0, |x| x.start())], &text[m.get(0).map_or(text.len(), |x| x.end())..]);
+    (rest.trim_end().to_string(), card)
+}
+
+/// Text with credentials hidden, as Harness shows what you sent: API keys and tokens keep their
+/// first characters only.
+pub fn mask_secrets(text: &str) -> String {
+    static KEYS: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(r"\b(sk-[A-Za-z0-9_-]{4}|sk-ant-[A-Za-z0-9_-]{4}|ghp_[A-Za-z0-9]{4}|github_pat_[A-Za-z0-9_]{4}|xox[baprs]-[A-Za-z0-9-]{4}|AKIA[A-Z0-9]{4}|AIza[A-Za-z0-9_-]{4})[A-Za-z0-9_\-]{12,}").unwrap()
+    });
+    KEYS.replace_all(text, "${1}••••••••").into_owned()
 }
 
 pub fn build(events: &[Value]) -> Chat {
@@ -296,6 +447,41 @@ mod tests {
         assert_eq!(t.answer, "已读取文件。");
         assert_eq!(t.ending, Some(Ending::Completed));
         assert_eq!(chat.turns[1].ending, Some(Ending::Failed { message: "no key".into(), code: "MISSING_CREDENTIAL".into() }));
+    }
+
+    #[test]
+    fn keeps_usage_files_todos_and_cards() {
+        let events = vec![
+            ev("turn/start", 1, json!({"turn": 1})),
+            ev("request/context", 1, json!({"provider": "gw", "model": "m1"})),
+            ev("assistant/message", 2, json!({"message": {"content": []}, "usage": {"inputTokens": 100, "outputTokens": 20, "cacheReadTokens": 60}})),
+            ev("tool/call", 2, json!({"callId": "a", "name": "edit", "arguments": "{\"file_path\":\"src/x.rs\",\"old_string\":\"a\",\"new_string\":\"b\"}"})),
+            ev("tool/result", 3, json!({"message": {"toolCallId": "a", "content": [{"type": "text", "text": "ok"}]}})),
+            ev("tool/call", 3, json!({"callId": "b", "name": "write", "arguments": "{\"file_path\":\"new.md\",\"content\":\"# hi\"}"})),
+            ev("tool/result", 3, json!({"message": {"toolCallId": "b", "content": [{"type": "text", "text": "ok"}]}})),
+            ev("tool/call", 3, json!({"callId": "c", "name": "edit", "arguments": "{\"file_path\":\"bad.rs\",\"old_string\":\"x\",\"new_string\":\"y\"}"})),
+            ev("tool/result", 3, json!({"message": {"toolCallId": "c", "content": [], "isError": true}})),
+            ev("tool/call", 4, json!({"callId": "d", "name": "todo_write", "arguments": "{\"todos\":[{\"content\":\"Read\",\"status\":\"completed\"},{\"content\":\"Fix\",\"status\":\"in_progress\"}]}"})),
+            ev("tool/result", 4, json!({"message": {"toolCallId": "d", "content": []}})),
+            ev("assistant/message", 5, json!({"message": {"content": [{"type": "text", "text": "Done.\n\n```action-card\n{\"action\":\"page\",\"title\":\"Make a page\",\"brief\":\"A summary page\",\"details\":{}}\n```\n"}]}, "usage": {"inputTokens": 10, "outputTokens": 5}})),
+            ev("turn/end", 6, json!({"turn": 1, "reason": {"kind": "completed"}})),
+        ];
+        let chat = build(&events);
+        let t = &chat.turns[0];
+        assert_eq!((t.usage.input, t.usage.output, t.usage.cache_read, t.usage.total), (110, 25, 60, 135));
+        assert_eq!(t.route, "gw / m1");
+        assert_eq!(t.files.len(), 2, "the failed edit isn't a change");
+        assert_eq!(t.files[0].edits[0], Edit { old: "a".into(), new: "b".into() });
+        assert!(t.files[1].written);
+        assert_eq!(chat.todos.iter().map(|x| x.status.as_str()).collect::<Vec<_>>(), ["completed", "in_progress"]);
+        assert_eq!(t.answer, "Done.");
+        assert_eq!(t.card.as_ref().map(|c| c.title.as_str()), Some("Make a page"));
+    }
+
+    #[test]
+    fn masks_keys() {
+        assert_eq!(mask_secrets("key sk-abcd1234567890abcdef1234 end"), "key sk-abcd•••••••• end");
+        assert_eq!(mask_secrets("no secrets here"), "no secrets here");
     }
 
     #[test]

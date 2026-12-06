@@ -47,13 +47,19 @@ impl Palette {
         }
     }
 
+    /// The terminal for a theme setting.
+    pub fn for_theme(_theme: &str, dark: bool) -> Self {
+        if dark { Self::dark() } else { Self::light() }
+    }
+
+    /// Dark: Catppuccin Mocha (MIT; github.com/catppuccin/catppuccin).
     pub fn dark() -> Self {
         Self {
-            foreground: 0xf9fafb,
-            background: 0x151517,
-            cursor: 0xf9fafb,
-            cursor_text: 0x151517,
-            selection: 0x34415b,
+            foreground: 0xcdd6f4,
+            background: 0x1e1e2e,
+            cursor: 0xf5e0dc,
+            cursor_text: 0x1e1e2e,
+            selection: 0x45475a,
             ansi: DARK_ANSI,
         }
     }
@@ -115,8 +121,8 @@ const LIGHT_ANSI: [Color24; 16] = [
 ];
 // Its dark theme keeps the terminal's standard colors.
 const DARK_ANSI: [Color24; 16] = [
-    0x2e3436, 0xcc0000, 0x4e9a06, 0xc4a000, 0x3465a4, 0x75507b, 0x06989a, 0xd3d7cf, //
-    0x555753, 0xef2929, 0x8ae234, 0xfce94f, 0x729fcf, 0xad7fa8, 0x34e2e2, 0xeeeeec,
+    0x45475a, 0xf38ba8, 0xa6e3a1, 0xf9e2af, 0x89b4fa, 0xf5c2e7, 0x94e2d5, 0xbac2de, //
+    0x585b70, 0xf38ba8, 0xa6e3a1, 0xf9e2af, 0x89b4fa, 0xf5c2e7, 0x94e2d5, 0xa6adc8,
 ];
 
 fn dim(c: Color24, toward: Color24) -> Color24 {
@@ -1087,7 +1093,7 @@ mod tests {
         let s = t.screen();
         assert_eq!(s.cols, 100);
         assert_eq!(s.rows.len(), 30);
-        assert_eq!(s.background, 0x151517);
+        assert_eq!(s.background, 0x1e1e2e);
     }
 
     #[test]

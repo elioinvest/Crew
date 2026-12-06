@@ -157,8 +157,10 @@ impl TerminalView {
                     TermEvent::Title | TermEvent::Bell => {}
                 }
                 if this.update(cx, |v, cx| {
+                    // What the program asks to copy goes through a background worker: written here,
+                    // a stream of such requests froze the window and blocked pasting elsewhere.
                     if let Some(text) = v.term.take_clipboard() {
-                        cx.write_to_clipboard(ClipboardItem::new_string(text));
+                        crate::clipboard::set_text(text);
                     }
                     cx.notify();
                 }).is_err() {

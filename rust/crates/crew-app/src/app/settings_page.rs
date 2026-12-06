@@ -164,7 +164,7 @@ impl CrewApp {
             worktree_dir: plain(text(&config, "worktreeDirectory"), "../worktrees", window, cx),
             worktree_setup: plain(text(&config, "worktreeSetup"), "e.g. copy %CREW_MAIN_GIT_WORKTREE%\\.env .", window, cx),
             font_size: plain((config.f32("fontSize", 14.) as i64).to_string(), "", window, cx),
-            theme: if config.str("theme") == "dark" { "dark".into() } else { "light".into() },
+            theme: if matches!(config.str("theme"), "dark" | "midnight") { "dark".into() } else { "light".into() },
             language: if config.str("language").is_empty() { "auto".into() } else { config.str("language").to_string() },
             close_to_tray: config.bool("closeToTray"),
             show_usage: config.bool("showUsage"),
