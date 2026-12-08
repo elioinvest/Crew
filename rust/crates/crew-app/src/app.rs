@@ -52,6 +52,7 @@ mod subagents;
 mod team_panel;
 mod phone;
 mod session_menus;
+mod session_tray;
 mod settings_page;
 mod term_links;
 mod tool_pages;
@@ -186,6 +187,7 @@ pub struct CrewApp {
     approvals: Vec<Prompt>,
     agent_editor: Option<agents_panel::AgentEditor>,
     run_cards: Vec<agents_panel::RunCard>,
+    session_tray: Vec<session_tray::SessionTrayEntry>,
     run_result: Option<agents_panel::RunResult>,
     run_clock: bool,
     settings: Option<settings_page::SettingsPage>,
@@ -512,6 +514,7 @@ impl CrewApp {
             approvals: Vec::new(),
             agent_editor: None,
             run_cards: Vec::new(),
+            session_tray: Vec::new(),
             run_result: None,
             run_clock: false,
             settings: None,
@@ -1230,12 +1233,23 @@ impl CrewApp {
                 app.installer_exited(key, window, cx);
                 return;
             }
+            let mut busy_change: Option<bool> = None;
             if let Some(o) = app.open.iter_mut().find(|o| o.key == key) {
                 match event {
-                    TerminalEvent::Exited => o.exited = true,
-                    TerminalEvent::Busy(busy) => o.busy = *busy,
+                    TerminalEvent::Exited => {
+                        o.exited = true;
+                        o.busy = false;
+                        busy_change = Some(false);
+                    }
+                    TerminalEvent::Busy(busy) => {
+                        o.busy = *busy;
+                        busy_change = Some(*busy);
+                    }
                     _ => {}
                 }
+            }
+            if let Some(b) = busy_change {
+                app.sync_session_activity(key, b);
                 cx.notify();
             }
         })
@@ -1499,6 +1513,7 @@ impl CrewApp {
                 return;
             };
             let removed = self.open.remove(i);
+            self.forget_session_tray(key);
             closed_parent_ids.push(removed.id.clone());
             if !removed.launch_id.is_empty() && removed.launch_id != removed.id {
                 closed_parent_ids.push(removed.launch_id.clone());
@@ -3726,7 +3741,31 @@ impl Render for CrewApp {
                 ))
             })
             .when(show_usage, |d| d.child(self.render_status_bar(cx)))
-            .when(self.tool_page != Some(tool_pages::ToolPage::Tasks), |d| d.children(self.render_run_cards(cx)))
+            .children({
+                let tray = self.render_session_tray(cx);
+                let runs = if self.tool_page != Some(tool_pages::ToolPage::Tasks) {
+                    self.render_run_cards(cx)
+                } else {
+                    None
+                };
+                if tray.is_none() && runs.is_none() {
+                    None
+                } else {
+                    Some(
+                        div()
+                            .id("top-right-floating-stack")
+                            .absolute()
+                            .top(px(54.))
+                            .right(px(16.))
+                            .flex()
+                            .flex_col()
+                            .items_end()
+                            .gap(px(8.))
+                            .children(tray)
+                            .children(runs),
+                    )
+                }
+            })
             .children(self.render_approvals(cx))
             .children(self.render_agent_editor(cx))
             .children(self.render_run_result(cx))

@@ -57,6 +57,7 @@ fn translate(text: &str) -> Option<&'static str> {
         "Member name" => "成员名称",
         "Team messages" => "团队消息",
         "To do" => "待办",
+        "Active sessions" => "活跃会话",
         "In progress" => "进行中",
         "Blocked" => "已阻塞",
         "Copied" => "已复制",

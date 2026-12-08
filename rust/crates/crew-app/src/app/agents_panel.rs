@@ -698,9 +698,6 @@ impl CrewApp {
         Some(
             div()
                 .id("run-cards")
-                .absolute()
-                .top(px(60.))
-                .right(px(16.))
                 .w(px(340.))
                 .flex()
                 .flex_col()

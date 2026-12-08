@@ -235,6 +235,7 @@ impl CrewApp {
     pub(super) fn close_harness_chat(&mut self, key: u64, cx: &mut Context<Self>) {
         let Some(i) = self.chat_index(key) else { return };
         let chat = self.harness_chats.remove(i);
+        self.forget_session_tray(key);
         if let Some(rt) = chat.runtime {
             rt.kill();
         }
@@ -573,6 +574,7 @@ impl CrewApp {
         c.busy_since = None;
         c.approvals.clear();
         c.questions.clear();
+        self.sync_session_activity(key, false);
         cx.notify();
     }
 
@@ -721,6 +723,7 @@ impl CrewApp {
     fn harness_pump(&mut self, cx: &mut Context<Self>) {
         let mut changed = false;
         let mut sessions_changed = false;
+        let mut tray_updates: Vec<(u64, bool)> = Vec::new();
         for c in self.harness_chats.iter_mut() {
             let incoming: Vec<Incoming> = c.rx.try_iter().collect();
             if c.running {
@@ -792,11 +795,13 @@ impl CrewApp {
                                 c.scroll.scroll_to_bottom();
                             }
                             "session.status" => {
-                                c.running = params.get("status").and_then(Value::as_str) == Some("running");
+                                let running = params.get("status").and_then(Value::as_str) == Some("running");
+                                c.running = running;
                                 c.busy_since = c.running.then(Instant::now);
                                 if !c.running {
                                     c.active_subagents.clear();
                                 }
+                                tray_updates.push((c.key, running));
                                 sessions_changed = true;
                             }
                             _ => {}
@@ -826,12 +831,16 @@ impl CrewApp {
                         c.running = false;
                         c.busy_since = None;
                         c.approvals.clear();
+                        tray_updates.push((c.key, false));
                         if !expected && !why.is_empty() {
                             c.error = Some(why);
                         }
                     }
                 }
             }
+        }
+        for (k, r) in tray_updates {
+            self.sync_session_activity(k, r);
         }
         if sessions_changed {
             self.refresh_harness_sessions(cx);
